@@ -9,10 +9,10 @@ Model predictions can be queried in standard `pymisha` verbs (`gextract`, `gextr
 ## Key Features
 
 - **Model runners:** `GenericPyTorchRunner` wraps a model taking `(B, 4, L)` one-hot DNA (`A, C, G, T`; `N` and chromosome overhangs zero-padded) and returning a tensor, tuple, or dict of heads, with optional AMP and reverse-complement averaging (with strand-paired heads). A runner is itself a `pymisha` model source (`seq_len`, `bin_size`, `track_names`, `score`, `stride`, `batch_size`).
-- **Shared forward passes:** heads registered on one runner are computed together in one forward pass per window.
+- **Shared forward passes & active-head filtering:** both profile and scalar (one-value-per-window) sequence heads registered on one runner share one forward pass per window, and `score(codes, heads=...)` computes only the heads referenced by the query.
 - **Window placement by `pymisha`:** one centred window per interval on an intervals iterator; on fixed bins, output spans that tile the chromosome from position 0 with the runner's stride, so values do not depend on the query.
-- **One-value-per-window heads and track-input CNNs:** registered by `gvtrack_create_model` as `pymisha` function sources (the window centred on each interval).
-- **Variant scoring:** `pm.gextract_variants(..., variants=table)` scores `ref` and `alt` on the same window.
+- **Track-input CNNs (`input_type="tracks"`):** registered by `gvtrack_create_model` as `pymisha` function sources supporting both scalar `(B,)` and 1D spatial `(B, L_bins)` outputs.
+- **Variant scoring & edits:** `pm.gextract_variants(..., variants=table)` and `edits=` work natively on both profile and scalar sequence heads.
 - **Track materialization:** `gtrack_create_from_model()` writes several heads to dense or sparse tracks with atomic staging, rollback on failure, and cross-database overwrite protection.
 - **Model loaders:** `CutHeadV4Runner` / `gvtrack_create_cuthead` and `CherimoyaRunner` / `gvtrack_create_cherimoya` (safe `weights_only=True` checkpoint loading), and `calibrate_cuthead_bias_center`.
 
@@ -71,20 +71,17 @@ model = MySeqCNN()  # load your trained weights here
 
 runner = pmnn.GenericPyTorchRunner(
     model,
-    in_window=2048,           # input window in bp
-    out_window=2048,          # output bins (an even number); smaller for trimmed models
-    out_bin_size=1,           # bp per output bin (e.g. 32 for Borzoi-like models)
-    track_names=["profile"],  # profile heads: dict key, tuple index ("0"), channel ("ch:2"), or "default"
-    rc_average=True,          # average forward + reverse-complement predictions
+    in_window=2048,                      # input window in bp
+    out_window=2048,                     # output bins (even or odd); smaller for trimmed models
+    out_bin_size=1,                      # bp per output bin (e.g. 32 for Borzoi-like models)
+    track_names=["profile", "count"],    # dict key, tuple index ("0"), channel ("ch:2"), or "default"
+    rc_average=True,                     # average forward + reverse-complement predictions
     device="cuda",
-    amp_dtype="bf16",         # None (fp32), "bf16", or "fp16"
-    batch_size=256,           # most windows per forward pass
+    amp_dtype="bf16",                    # None (fp32), "bf16", or "fp16"
+    batch_size=256,                      # most windows per forward pass
 )
 pm.gvtrack_create("cnn_profile", runner, head="profile", func="avg")
-
-# A head with one value per window is a function of intervals: the window centred on each one.
-# gvtrack_create_model handles both kinds and returns the runner.
-pmnn.gvtrack_create_model("cnn_count", runner, head="count")
+pm.gvtrack_create("cnn_count", runner, head="count", func="avg")
 
 # Score peaks alongside an on-disk observed track in one query
 peaks = pm.gintervals_import_bed("peaks.bed", keep_order=True)
@@ -137,17 +134,18 @@ with pm.gwith_vtracks():
 
 ## Multi-Track Input CNNs (`input_type="tracks"`)
 
-Run a PyTorch CNN over existing `pymisha` numeric tracks. Each window is extracted as a `(B, C, window // track_binsize)` float32 tensor (zero/`fill_nan`-padded at chromosome edges); the model returns one value per window, and each iterator interval gets the window centred on it:
+Run a PyTorch CNN over existing `pymisha` numeric tracks. Each window is extracted as a `(B, C, window // track_binsize)` float32 tensor (zero/`fill_nan`-padded at chromosome edges); the model can return either one scalar value per window `(B,)` or a 1D spatial profile `(B, out_window)` reduced over overlapping bins with `reduce=`:
 
 ```python
 runner = pmnn.gvtrack_create_model(
     "epi_cnn",
-    model=track_cnn,    # (B, C, L_bins) -> (B,)
+    model=track_cnn,    # (B, C, L_bins) -> (B,) or (B, L_bins)
     input_type="tracks",
     tracks=["chip_track_a", "chip_track_b", "atac_track"],
     track_binsize=20,   # bp per input bin
     window=2000,        # 100 input bins of 20 bp
     fill_nan=0.0,       # replacement for missing values inside input tracks
+    reduce="mean",      # reducer for spatial (B, L_bins) outputs
     device="cuda",
     batch_size=256,
 )
@@ -159,15 +157,17 @@ scores = pm.gextract("epi_cnn", intervals=peaks, iterator=peaks)
 
 ## Variant Scoring & In-Silico Mutagenesis (`gextract_variants`)
 
-A profile head scores an explicit variants table; each row is scored on one window centred on it, unedited (`ref`) and edited (`alt`):
+Both profile and scalar sequence heads score an explicit variants table; each row is scored on one window centred on it, unedited (`ref`) and edited (`alt`):
 
 ```python
 snps = pm.gintervals_import_vcf("variants.vcf")
 var_df = pm.gextract_variants("cnn_profile", intervals=peaks, variants=snps, iterator=peaks)
 var_df["delta"] = var_df["cnn_profile.alt"] - var_df["cnn_profile.ref"]
+# Scalar sequence heads work the same way:
+cnt_df = pm.gextract_variants("cnn_count", intervals=peaks, variants=snps, iterator=peaks)
 ```
 
-For saturation mutagenesis, pass a table with the three alternative bases of every position of interest, or `variants=None` for every substitution inside the row itself. Heads with one value per window are not supported by `gextract_variants`.
+For saturation mutagenesis, pass a table with the three alternative bases of every position of interest, or `variants=None` for every substitution inside the row itself.
 
 ---
 
@@ -214,7 +214,7 @@ See [GUIDE.md](GUIDE.md) for detailed recipes and adapter-specific documentation
 - `rc_average` and `batch_size` belong to the runner, shared by its virtual tracks.
 - `variant_reach` is gone: pass `variants=`, or `variants=None` for every substitution inside the row itself.
 - `clear_model_cache` is gone. `pymisha` keeps the outputs of a runner that has a `cache_key` (set for runners loaded from a checkpoint path; pass `cache_key=` for a model object) for the session: `pm.gvtrack_cache_clear()` empties it.
-- A profile head can be registered on an edited genome: `pm.gvtrack_create(name, runner, head=..., edits=pm.gseq_edit_shuffle(sites, k=2, seed=60427))`; for a head with one value per window use `pmnn.gvtrack_create_model(name, runner, head=..., edits=...)` (see GUIDE.md, Recipe 5).
+- Any sequence head (profile or scalar) can be registered on an edited genome: `pm.gvtrack_create(name, runner, head=..., edits=pm.gseq_edit_shuffle(sites, k=2, seed=60427))` or `pmnn.gvtrack_create_model(name, runner, head=..., edits=...)` (see GUIDE.md, Recipe 5).
 
 ---
 

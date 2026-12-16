@@ -88,9 +88,13 @@ def device() -> str:
 def reset_example_db():
     pm.gdb_init_examples()
     pm.gvtrack_clear()
+    if hasattr(pm, "gvtrack_cache_clear"):
+        pm.gvtrack_cache_clear()
     pmnn.invalidate_chrom_size_cache()
     yield
     pm.gvtrack_clear()
+    if hasattr(pm, "gvtrack_cache_clear"):
+        pm.gvtrack_cache_clear()
 
 
 class _HeadSpy:
@@ -144,9 +148,9 @@ def test_seq_cnn_parity_and_shared_cache(device: str):
         progress=False,
     )
     assert res is not None and len(res) == 4
-    # The two profile heads share every forward pass; the scalar head is a function source
-    assert runner.track_names == ["h0", "h1"]
-    assert spy.shared("h0", "h1") and ["scalar"] in spy.calls, spy.calls
+    # Profile and scalar heads all live natively on one runner and share every forward pass
+    assert runner.track_names == ["h0", "h1", "scalar"]
+    assert spy.shared("h0", "h1", "scalar") and spy.calls, spy.calls
 
     # Recover input row order via intervalID (A14)
     res_ord = res.sort_values("intervalID").reset_index(drop=True)
@@ -166,6 +170,44 @@ def test_seq_cnn_parity_and_shared_cache(device: str):
     np.testing.assert_allclose(res_ord["h0"].to_numpy(), ref_h0, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(res_ord["h1"].to_numpy(), ref_h1, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(res_ord["sc"].to_numpy(), ref_sc, rtol=1e-5, atol=1e-5)
+
+
+def test_active_head_filtering(device: str):
+    """pymisha passes heads= to ModelRunner.score so only heads used by the query are computed."""
+    model = ToySeqCNN()
+    runner = pmnn.gvtrack_create_model(
+        "sp_h0", model, input_type="seq", window=100, out_window=100,
+        head="h0", reduce="mean", device=device,
+    )
+    pmnn.gvtrack_create_model(
+        "sp_h1", runner, input_type="seq", window=100, out_window=100,
+        head="h1", reduce="mean", device=device,
+    )
+    pmnn.gvtrack_create_model(
+        "sp_sc", runner, input_type="seq", window=100, out_window=100,
+        head="scalar", device=device,
+    )
+    assert runner.track_names == ["h0", "h1", "scalar"]
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0, chrom0], "start": [1000, 3000], "end": [1020, 3020]})
+
+    # Warm pymisha's one-time geometry probe for this runner
+    _ = pm.gextract("sp_h0", intervals=iv.iloc[:1], iterator=iv.iloc[:1], progress=False)
+    if hasattr(pm, "gvtrack_cache_clear"):
+        pm.gvtrack_cache_clear()
+
+    spy = _HeadSpy(runner)
+    _ = pm.gextract("sp_h0", intervals=iv, iterator=iv, progress=False)
+    assert spy.calls == [["h0"]], f"Expected only ['h0'] computed, got {spy.calls}"
+
+    spy.calls.clear()
+    _ = pm.gextract(["sp_h0", "sp_sc"], intervals=iv, iterator=iv, progress=False)
+    assert spy.calls == [["h0", "scalar"]], f"Expected ['h0', 'scalar'] computed, got {spy.calls}"
+
+    spy.calls.clear()
+    _ = pm.gextract("sp_sc", intervals=iv, iterator=iv, progress=False)
+    assert spy.calls == [["scalar"]], f"Expected only ['scalar'] computed, got {spy.calls}"
 
 
 def test_boundary_zero_padding(device: str):
@@ -349,7 +391,8 @@ def test_model_output_cache_and_cache_key(device: str):
 
 
 def test_knockout_with_edits(device: str):
-    """A profile head with edits= predicts the edited genome next to the reference."""
+    """Profile and scalar heads with edits= predict the edited genome next to the reference,
+    including windows that overhang chromosome start (zero-padded without midpoint drift)."""
     import inspect
 
     if "edits" not in inspect.signature(pm.gvtrack_create).parameters:
@@ -357,43 +400,62 @@ def test_knockout_with_edits(device: str):
     model = ToySeqCNN()
     runner = pmnn.GenericPyTorchRunner(model, in_window=100, out_window=100, device=device, track_names=["h0"])
     chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
-    site = pd.DataFrame({"chrom": [chrom0], "start": [5040], "end": [5060]})
-    ko = pm.gseq_edit_implant(site, "A" * 20)
+    site_mid = pd.DataFrame({"chrom": [chrom0], "start": [5040], "end": [5060]})
+    site_edge = pd.DataFrame({"chrom": [chrom0], "start": [10], "end": [30]})
+    ko = pd.concat(
+        [pm.gseq_edit_implant(site_edge, "A" * 20), pm.gseq_edit_implant(site_mid, "A" * 20)],
+        ignore_index=True,
+    )
     pm.gvtrack_create("ko_ref", runner, head="h0")
     pm.gvtrack_create("ko_alt", runner, head="h0", edits=ko)
-    # a one-value head (function source): its window is centred on the interval, so the
-    # interval at 5090..5110 reads 5050..5150, which meets the edit while the interval does not
+    # Scalar head is also a native model source on the same runner
     pmnn.gvtrack_create_model("ko_s_ref", runner, head="scalar")
     pmnn.gvtrack_create_model("ko_s_alt", runner, head="scalar", edits=ko)
-    iv = pd.DataFrame({"chrom": chrom0, "start": [5040, 9040, 5090], "end": [5060, 9060, 5110]})
+    iv = pd.DataFrame({
+        "chrom": chrom0,
+        "start": [5040, 9040, 5090, 10],
+        "end":   [5060, 9060, 5110, 30],
+    })
     res = pm.gextract(["ko_ref", "ko_alt", "ko_s_ref", "ko_s_alt"], intervals=iv, iterator=iv, progress=False)
-    res = res.sort_values("intervalID")
+    res = res.sort_values("intervalID").reset_index(drop=True)
 
-    def fwd(start: int, edited: bool) -> dict[str, torch.Tensor]:
-        seq = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [start], "end": [start + 100]}))[0]
+    def fwd(start: int, edited: bool, edit_lo: int = 5040, edit_hi: int = 5060) -> dict[str, torch.Tensor]:
+        c_start = max(start, 0)
+        left_pad = c_start - start
+        seq = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [c_start], "end": [start + 100]}))[0]
         if edited:
-            lo, hi = max(5040 - start, 0), 5060 - start
-            seq = seq[:lo] + "A" * (hi - lo) + seq[hi:]
-        x = torch.from_numpy(pmnn.encode_sequences_to_onehot([seq], 100)).to(device)
+            lo = max(edit_lo - c_start, 0)
+            hi = min(edit_hi - c_start, len(seq))
+            if hi > lo:
+                seq = seq[:lo] + "A" * (hi - lo) + seq[hi:]
+        lp = np.array([left_pad], dtype=np.int64) if left_pad > 0 else None
+        x = torch.from_numpy(pmnn.encode_sequences_to_onehot([seq], 100, left_pads=lp)).to(device)
         with torch.inference_mode():
             return {k: v.cpu() for k, v in model.to(device)(x).items()}
 
-    # profile head: the grid window 5000..5100 holds the interval, bins 40..60
+    # Profile head: window 5000..5100 holds [5040, 5060) at bins 40..60
     np.testing.assert_allclose(res["ko_ref"].iloc[0], float(fwd(5000, False)["h0"][0, 40:60].mean()), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(res["ko_alt"].iloc[0], float(fwd(5000, True)["h0"][0, 40:60].mean()), rtol=1e-5, atol=1e-5)
     assert abs(res["ko_alt"].iloc[0] - res["ko_ref"].iloc[0]) > 1e-3
-    assert res["ko_alt"].iloc[1] == res["ko_ref"].iloc[1]  # a window that does not touch the edit
-    # one-value head: windows 5000..5100 (row 0) and 5050..5150 (row 2) meet the edit
+    assert res["ko_alt"].iloc[1] == res["ko_ref"].iloc[1]  # window untouched by edits
+    # Scalar head: windows 5000..5100 (row 0) and 5050..5150 (row 2) meet the mid edit
     for i, start in ((0, 5000), (2, 5050)):
         np.testing.assert_allclose(res["ko_s_ref"].iloc[i], float(fwd(start, False)["scalar"][0]), rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(res["ko_s_alt"].iloc[i], float(fwd(start, True)["scalar"][0]), rtol=1e-5, atol=1e-5)
         assert abs(res["ko_s_alt"].iloc[i] - res["ko_s_ref"].iloc[i]) > 1e-4
     assert res["ko_s_alt"].iloc[1] == res["ko_s_ref"].iloc[1]
+    # Chromosome-start boundary row [10, 30): window [-30, 70) zero-padded on [-30, 0), no midpoint drift!
+    ref_edge = fwd(-30, False, 10, 30)
+    alt_edge = fwd(-30, True, 10, 30)
+    np.testing.assert_allclose(res["ko_ref"].iloc[3], float(ref_edge["h0"][0, 40:60].mean()), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(res["ko_alt"].iloc[3], float(alt_edge["h0"][0, 40:60].mean()), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(res["ko_s_ref"].iloc[3], float(ref_edge["scalar"][0]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(res["ko_s_alt"].iloc[3], float(alt_edge["scalar"][0]), rtol=1e-5, atol=1e-5)
 
 
 def test_track_input_cnn_parity(device: str):
-    """Multi-track input 2-layer CNN (scalar output, independent reference), refusal of
-    spatial outputs, and fill_nan=nan handling."""
+    """Multi-track input 2-layer CNNs: both scalar (B,) and spatial (B, L_bins) outputs
+    vs independent reference, plus fill_nan=nan handling."""
     model = ToyTrackCNN(in_channels=2)
     pmnn.gvtrack_create_model(
         "track_cnn",
@@ -432,16 +494,62 @@ def test_track_input_cnn_parity(device: str):
         ref = model.to(device)(torch.from_numpy(x_ref).to(device)).cpu().numpy()
     np.testing.assert_allclose(res_ord["v"].to_numpy(), ref, rtol=1e-5, atol=1e-5)
 
-    # A spatial-output track CNN is refused (only one value per window for track inputs)
-    raised = False
-    try:
-        pmnn.gvtrack_create_model(
-            "track_cnn_sp", lambda x: x[:, 0, :], input_type="tracks", tracks=["dense_track"],
-            track_binsize=20, window=200, device=device,
-        )
-    except ValueError:
-        raised = True
-    assert raised and "track_cnn_sp" not in pm.gvtrack_ls()
+    # Spatial-output track CNN: (B, C, L_bins) -> (B, L_bins), out_bin_size defaults to track_binsize
+    class SpatialTrackCNN(nn.Module):
+        def __init__(self, in_channels: int = 2) -> None:
+            super().__init__()
+            torch.manual_seed(456)
+            self.net = nn.Sequential(
+                nn.Conv1d(in_channels, 4, kernel_size=3, padding=1),
+                nn.GELU(),
+                nn.Conv1d(4, 1, kernel_size=3, padding=1),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.net(x)[:, 0, :]
+
+    sp_model = SpatialTrackCNN(in_channels=2)
+    sp_runner = pmnn.gvtrack_create_model(
+        "track_cnn_sp",
+        sp_model,
+        input_type="tracks",
+        tracks=["dense_track", "sparse_track"],
+        track_binsize=20,
+        window=200,
+        reduce="mean",
+        fill_nan=0.0,
+        device=device,
+    )
+    pmnn.gvtrack_create_model(
+        "track_cnn_sp_max",
+        sp_runner,
+        input_type="tracks",
+        tracks=["dense_track", "sparse_track"],
+        track_binsize=20,
+        reduce="max",
+        fill_nan=0.0,
+    )
+    assert sp_runner.out_bin_size == 20 and sp_runner.out_window == 10
+    # 40 bp interval [10_000, 10_040) -> center 10_020 -> window [9920, 10_120) -> bins [4:6]
+    iv_sp = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [10_040]})
+    res_sp = pm.gextract(
+        ["track_cnn_sp", "track_cnn_sp_max"],
+        intervals=iv_sp,
+        iterator=iv_sp,
+        colnames=["v_mean", "v_max"],
+        progress=False,
+    )
+    b_starts_sp = 9920 + 20 * np.arange(10, dtype=np.int64)
+    bins_sp = pd.DataFrame({"chrom": [chrom0] * 10, "start": b_starts_sp, "end": b_starts_sp + 20})
+    ex_sp = pm.gextract(
+        ["dense_track", "sparse_track"], intervals=bins_sp, iterator=bins_sp,
+        colnames=["t0", "t1"], progress=False,
+    ).sort_values("intervalID").reset_index(drop=True)
+    x_sp_ref = np.nan_to_num(ex_sp[["t0", "t1"]].to_numpy(dtype=np.float32), nan=0.0).T[None, :, :]
+    with torch.inference_mode():
+        y_sp_ref = sp_model.to(device)(torch.from_numpy(x_sp_ref).to(device)).cpu().numpy()
+    np.testing.assert_allclose(res_sp["v_mean"].iloc[0], float(y_sp_ref[0, 4:6].mean()), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(res_sp["v_max"].iloc[0], float(y_sp_ref[0, 4:6].max()), rtol=1e-5, atol=1e-5)
 
     # fill_nan=nan must not crash with invalid expression syntax
     x_nan = pmnn.extract_track_windows_tensor(
@@ -480,14 +588,15 @@ def test_all_pymisha_verbs(device: str):
 
 
 def test_gextract_variants_explicit_table(device: str):
-    """Explicit variants on a profile head: .ref and .alt are the model on the window centred
-    on the row, unedited and edited. The default (every substitution in reach) is refused for
-    a model source, and a one-value-per-window head (a function source) is refused."""
+    """Explicit variants and variants=None saturation on BOTH profile and scalar heads:
+    .ref and .alt are the model on the window centred on the row, unedited and edited."""
     model = ToySeqCNN()
-    pmnn.gvtrack_create_model(
+    runner = pmnn.gvtrack_create_model(
         "cnn_var", model, input_type="seq", window=100, out_window=100,
         head="h0", reduce="mean", device=device,
     )
+    pmnn.gvtrack_create_model("cnn_var_sc", runner, head="scalar")
+
     chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
     iv = pd.DataFrame({"chrom": [chrom0], "start": [5000], "end": [5001]})
     seq = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [4950], "end": [5050]}))[0]
@@ -503,34 +612,49 @@ def test_gextract_variants_explicit_table(device: str):
     assert res is not None and len(res) == 3
     pd.testing.assert_frame_equal(res, res2)
 
+    # Scalar head is natively supported by gextract_variants (alone or alongside profile heads)
+    res_sc = pm.gextract_variants("cnn_var_sc", intervals=iv, variants=variants, iterator=iv)
+    assert res_sc is not None and len(res_sc) == 3
+
     ohe_ref = pmnn.encode_sequences_to_onehot([seq], 100)
     base_map = {"A": 0, "C": 1, "G": 2, "T": 3}
     with torch.inference_mode():
-        y_ref = float(model.to(device)(torch.from_numpy(ohe_ref).to(device))["h0"][0, 50].cpu())
-    for _, row in res.iterrows():
+        out_ref = model.to(device)(torch.from_numpy(ohe_ref).to(device))
+        y_ref = float(out_ref["h0"][0, 50].cpu())
+        sc_ref = float(out_ref["scalar"][0].cpu())
+    for (_, row), (_, row_sc) in zip(res.iterrows(), res_sc.iterrows(), strict=True):
         ohe_alt = ohe_ref.copy()
         ohe_alt[0, :, 50] = 0.0
         ohe_alt[0, base_map[row["alt"]], 50] = 1.0
         with torch.inference_mode():
-            y_alt = float(model.to(device)(torch.from_numpy(ohe_alt).to(device))["h0"][0, 50].cpu())
+            out_alt = model.to(device)(torch.from_numpy(ohe_alt).to(device))
+            y_alt = float(out_alt["h0"][0, 50].cpu())
+            sc_alt = float(out_alt["scalar"][0].cpu())
         np.testing.assert_allclose(row["cnn_var.ref"], y_ref, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(row["cnn_var.alt"], y_alt, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(row_sc["cnn_var_sc.ref"], sc_ref, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(row_sc["cnn_var_sc.alt"], sc_alt, rtol=1e-5, atol=1e-5)
 
-    pmnn.gvtrack_create_model("cnn_var_sc", model, window=100, head="scalar", device=device)
     # variants=None is every substitution in the row itself: the same three here
     sat = pm.gextract_variants("cnn_var", intervals=iv, iterator=iv)
+    sat_sc = pm.gextract_variants("cnn_var_sc", intervals=iv, iterator=iv)
     key = ["pos", "alt"]
     pd.testing.assert_frame_equal(
         sat.sort_values(key).reset_index(drop=True)[[*key, "cnn_var.ref", "cnn_var.alt"]],
         res.sort_values(key).reset_index(drop=True)[[*key, "cnn_var.ref", "cnn_var.alt"]],
     )
-    # A head with one value per window is a function source without a variants parameter
-    raised = False
+    pd.testing.assert_frame_equal(
+        sat_sc.sort_values(key).reset_index(drop=True)[[*key, "cnn_var_sc.ref", "cnn_var_sc.alt"]],
+        res_sc.sort_values(key).reset_index(drop=True)[[*key, "cnn_var_sc.ref", "cnn_var_sc.alt"]],
+    )
+
+    # reduce="sum" on a scalar sequence head must be refused upfront
+    raised_sum = False
     try:
-        pm.gextract_variants("cnn_var_sc", intervals=iv, iterator=iv, variants=variants)
+        pmnn.gvtrack_create_model("cnn_bad_sc_sum", model, window=100, head="scalar", reduce="sum", device=device)
     except ValueError:
-        raised = True
-    assert raised, "gextract_variants on a one-value head should be refused"
+        raised_sum = True
+    assert raised_sum and "cnn_bad_sc_sum" not in pm.gvtrack_ls()
 
 
 def test_no_pymisha_patching(device: str):
@@ -715,7 +839,7 @@ def test_cherimoya_multigroup_signal_groups_mapping(device: str):
     np.testing.assert_allclose(cnt_sum, np.expm1(o0["count"]), rtol=1e-5, atol=1e-4)
     # Channel 1 had higher logits (+0.5) than channel 0, so it must carry >50% of the mass
     assert float(o1["profile_prob"][0].sum()) > float(o0["profile_prob"][0].sum())
-    assert pmnn.__version__ == "0.3.0"
+    assert pmnn.__version__ == "0.4.0"
 
 
 def test_gtrack_create_from_model_multihead(device: str):
@@ -1451,9 +1575,9 @@ def test_synthetic_cuthead_v4_contracts(device: str):
     v_c1 = float(pm.gextract("ch_c1", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
     np.testing.assert_allclose(v_c1, 4.5)
 
-    # A profile head is a pymisha model source (2114 bp in, 1000 bins of 1 bp out)
+    # Both profile and scalar heads are native pymisha model source heads on the same runner
     _, names = pmnn.gvtrack_create_cuthead("ch", r_c0, heads=("P_nuc", "log1p_count"))
-    assert names == ["ch_P_nuc", "ch_log1p_count"] and r_c0.track_names == ["P_nuc"]
+    assert names == ["ch_P_nuc", "ch_log1p_count"] and r_c0.track_names == ["P_nuc", "log1p_count"]
     grid = pm.gextract(names, intervals=pd.DataFrame({"chrom": [chrom0], "start": [5000], "end": [5200]}),
                        iterator=100, colnames=["pn", "cnt"], progress=False)
     np.testing.assert_allclose(grid["pn"].to_numpy(), 0.25, rtol=1e-6)
@@ -1470,13 +1594,23 @@ def test_hotpath_chrom_sizes_no_gdb_info_reread(device: str):
     pmnn.gvtrack_create_model(
         "hp_vt", lambda x: x.sum(dim=(1, 2)), window=20, device=device
     )
+    pmnn.gvtrack_create_model(
+        "hp_tr",
+        lambda x: x.mean(dim=(1, 2)),
+        input_type="tracks",
+        tracks=["dense_track"],
+        track_binsize=20,
+        window=100,
+        device=device,
+    )
     # Warm chrom_sizes cache
-    v0 = float(pm.gextract("hp_vt", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
+    v0 = pm.gextract(["hp_vt", "hp_tr"], intervals=iv, iterator=iv, colnames=["s", "t"], progress=False)
 
     # Subsequent calls MUST NOT invoke pm.gdb_info()!
     with patch.object(pm, "gdb_info", side_effect=AssertionError("gdb_info should not be called on cache hit")):
-        v1 = float(pm.gextract("hp_vt", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
-    np.testing.assert_allclose(v1, v0)
+        v1 = pm.gextract(["hp_vt", "hp_tr"], intervals=iv, iterator=iv, colnames=["s", "t"], progress=False)
+    np.testing.assert_allclose(v1["s"].to_numpy(), v0["s"].to_numpy())
+    np.testing.assert_allclose(v1["t"].to_numpy(), v0["t"].to_numpy())
 
 
 _PM030_SHADOW_TEST_GLOBAL = 999.0
@@ -1513,20 +1647,26 @@ def test_pymisha_030_gpu_verbs_and_gextract_torch(device: str):
         progress=False,
     )
 
-    # 1. gextract_torch: shared forward passes + device tensors + exact parity
+    # 1. gextract_torch: zero-copy GPU path (cache_key=None), shared forward passes + exact parity
+    assert runner.cache_key is None
+    pmnn.gvtrack_create_model("gpu_sc", runner, head="scalar")
+    cpu_sc = pm.gextract("gpu_sc", intervals=scope, iterator=20, colnames=["sc"], progress=False)
     spy = _HeadSpy(runner)
     torch_res = pm.gextract_torch(
-        ["gpu_m0", "gpu_m1", "dense_track"],
+        ["gpu_m0", "gpu_m1", "gpu_sc", "dense_track"],
         intervals=scope,
         iterator=20,
-        colnames=["m0", "m1", "dt"],
+        colnames=["m0", "m1", "sc", "dt"],
         device=device,
     )
-    assert spy.shared("h0", "h1") and spy.calls, spy.calls
+    assert spy.shared("h0", "h1", "scalar") and spy.calls, spy.calls
     assert isinstance(torch_res["m0"], torch.Tensor)
+    assert isinstance(torch_res["sc"], torch.Tensor)
     assert torch_res["m0"].device.type == torch.device(device).type
+    assert torch_res["sc"].device.type == torch.device(device).type
     np.testing.assert_allclose(torch_res["m0"].cpu().numpy(), cpu_df["m0"].to_numpy(), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(torch_res["m1"].cpu().numpy(), cpu_df["m1"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(torch_res["sc"].cpu().numpy(), cpu_sc["sc"].to_numpy(), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(
         torch_res["dt"].cpu().numpy(), cpu_df["dt"].to_numpy(), rtol=1e-5, atol=1e-5, equal_nan=True
     )

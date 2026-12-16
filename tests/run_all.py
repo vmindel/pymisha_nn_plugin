@@ -63,6 +63,12 @@ def _log_environment() -> None:
     )
 
 
+def _clear_vtracks_and_cache() -> None:
+    pm.gvtrack_clear()
+    if hasattr(pm, "gvtrack_cache_clear"):
+        pm.gvtrack_cache_clear()
+
+
 def run_suite(*, unit_only: bool = False) -> int:
     import test_unit_synthetic as t_unit
 
@@ -80,7 +86,7 @@ def run_suite(*, unit_only: bool = False) -> int:
     print("\n================ UNIT TESTS (example DB) ================")
     for fn in unit_tests:
         pm.gdb_init_examples()
-        pm.gvtrack_clear()
+        _clear_vtracks_and_cache()
         pmnn.invalidate_chrom_size_cache()
         t0 = time.perf_counter()
         try:
@@ -101,7 +107,7 @@ def run_suite(*, unit_only: bool = False) -> int:
             else:
                 raise
         finally:
-            pm.gvtrack_clear()
+            _clear_vtracks_and_cache()
 
     if not unit_only:
         import test_cuthead_mm10 as t_mm10
@@ -129,6 +135,7 @@ def run_suite(*, unit_only: bool = False) -> int:
             ]
 
             for fn in mm10_tests:
+                _clear_vtracks_and_cache()
                 t0 = time.perf_counter()
                 try:
                     fn(pm, peaks, dev)
@@ -148,7 +155,7 @@ def run_suite(*, unit_only: bool = False) -> int:
                     else:
                         raise
                 finally:
-                    pm.gvtrack_clear()
+                    _clear_vtracks_and_cache()
 
     print(
         f"\n================ SUMMARY: {passed} passed, {skipped} skipped, {failed} failed ================"

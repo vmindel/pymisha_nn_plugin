@@ -3,9 +3,11 @@
 A runner is passed to ``pm.gvtrack_create(name, runner, head=...)`` as is: it has the
 attributes pymisha reads from a sequence model (``seq_len``, ``bin_size``, ``track_names``,
 ``score``, ``stride``, ``batch_size``). pymisha places the input windows, extracts their
-sequence, calls ``score`` in batches and reduces the output bins; the runner turns base codes
-into one-hot input, runs the model (with optional AMP and reverse-complement averaging) and
-returns the bins of every head in ``track_names``.
+sequence, calls ``score(codes, heads=...)`` in batches for only the queried heads, and
+reduces the output bins; the runner turns base codes into one-hot input, runs the model
+(with optional AMP and reverse-complement averaging), broadcasts scalar heads across the
+window's output bins, and returns the requested heads (staying on device as a tensor when
+supported).
 """
 
 from __future__ import annotations
@@ -15,6 +17,12 @@ from typing import Any, Sequence
 
 import numpy as np
 import torch
+
+_OHE_LUT = np.zeros((5, 4), dtype=np.float32)
+_OHE_LUT[0, 0] = 1.0
+_OHE_LUT[1, 1] = 1.0
+_OHE_LUT[2, 2] = 1.0
+_OHE_LUT[3, 3] = 1.0
 
 
 def _check_int_param(val: Any, name: str, *, minimum: int = 1) -> int:
@@ -88,6 +96,7 @@ class ModelRunner:
     rc_swap_pairs: dict[str, str]
     pad_batch: bool
     checkpoint_path: str | None = None
+    _accepts_device_tensor: bool = False
 
     def __init__(
         self,
@@ -126,6 +135,8 @@ class ModelRunner:
         self._checkpoint_id: tuple[str, int, int] | None = None
         self._cache_off = False
         self._has_vtracks = False   # set once gvtrack_create_model registers a head
+        self._ohe_lut_dev: torch.Tensor | None = None
+        self._head_dims: dict[str, int] = {}
         self.n_forward_passes: int = 0
         self.n_windows_scored: int = 0
 
@@ -168,60 +179,128 @@ class ModelRunner:
         self.n_forward_passes = 0
         self.n_windows_scored = 0
 
+    def _get_device_ohe_lut(self) -> torch.Tensor:
+        if self._ohe_lut_dev is None or self._ohe_lut_dev.device != self.device:
+            self._ohe_lut_dev = torch.from_numpy(_OHE_LUT).to(self.device)
+        return self._ohe_lut_dev
+
     def predict_windows(
         self,
-        x_np: np.ndarray,
+        x_np: np.ndarray | torch.Tensor,
         heads: Sequence[str],
         *,
         rc_average: bool = False,
-    ) -> dict[str, np.ndarray]:
-        """Run one batch ``(B, C, in_window)`` and return ``{head: ndarray}``.
+    ) -> dict[str, Any]:
+        """Run one batch ``(B, C, in_window)`` and return ``{head: ndarray | Tensor}``.
 
         Each value has shape ``(B,)`` (scalar head) or ``(B, out_L)`` (1D profile).
+        Built-in runners preserve type (``Tensor`` in -> ``Tensor`` out on ``self.device``;
+        ``ndarray`` in -> ``ndarray`` out on CPU).
         """
         raise NotImplementedError
 
     def predict_padded(
-        self, x_np: np.ndarray, heads: Sequence[str], *, rc_average: bool = False
-    ) -> dict[str, np.ndarray]:
+        self,
+        x_np: np.ndarray | torch.Tensor,
+        heads: Sequence[str],
+        *,
+        rc_average: bool = False,
+    ) -> dict[str, Any]:
         """:meth:`predict_windows`, with a short batch padded to ``batch_size`` when
         ``pad_batch`` is set on CUDA, so every call runs at one batch shape."""
         b = len(x_np)
         target = self.batch_size
         if not self.pad_batch or self.device.type != "cuda" or b == 0 or b >= target:
             return self.predict_windows(x_np, heads, rc_average=rc_average)
-        out = self.predict_windows(x_np[np.arange(target) % b], heads, rc_average=rc_average)
+        if isinstance(x_np, torch.Tensor):
+            idx: Any = torch.arange(target, device=x_np.device) % b
+        else:
+            idx = np.arange(target) % b
+        out = self.predict_windows(x_np[idx], heads, rc_average=rc_average)
         self.n_windows_scored -= target - b
         return {h: arr[:b] for h, arr in out.items()}
 
-    def score(self, codes: np.ndarray) -> np.ndarray:
+    def score(
+        self,
+        codes: np.ndarray,
+        heads: Sequence[str] | None = None,
+    ) -> np.ndarray | torch.Tensor:
         """pymisha model source call: ``(n, seq_len)`` int8 base codes (0..3 = A, C, G, T;
-        4 = N or past a chromosome end, one-hot all zeros) to ``(n, bins, len(track_names))``.
+        4 = N or past a chromosome end, one-hot all zeros) to ``(n, out_window, len(heads))``.
+
+        When ``heads`` is supplied by pymisha, only those heads are computed. One-value-per-window
+        scalar heads ``(n,)`` are broadcast across ``out_window`` bins so scalar and profile heads
+        share the exact same window placement, forward passes, session cache, ``edits=``, and
+        ``gextract_variants`` support.
         """
         if self.in_bin_size != 1:
             raise ValueError(
                 f"{type(self).__name__} reads tracks, not sequence; it has no sequence score. "
                 "Register it with pymisha_nn.gvtrack_create_model(..., input_type='tracks')."
             )
-        if not self.track_names:
+        asked = list(self.track_names) if heads is None else [str(h) for h in heads]
+        if not asked:
             raise ValueError(f"{type(self).__name__}.track_names is empty; list the heads to score")
-        codes = np.asarray(codes)
-        n, length = codes.shape
-        x = np.zeros((n, 4, length), dtype=np.float32)
-        r, p = np.nonzero((codes >= 0) & (codes < 4))
-        x[r, codes[r, p].astype(np.int64), p] = 1.0
-        out = self.predict_padded(x, self.track_names, rc_average=self.rc_average)
-        cols = []
-        for h in self.track_names:
-            a = np.asarray(out[h])
-            if a.ndim != 2:
+        codes_arr = np.asarray(codes)
+        if codes_arr.ndim != 2:
+            raise ValueError(f"Expected 2D base codes array (n, seq_len), got shape {codes_arr.shape}")
+        n = int(codes_arr.shape[0])
+        if n == 0:
+            if self._accepts_device_tensor:
+                return torch.empty((0, self.out_window, len(asked)), dtype=torch.float32, device=self.device)
+            return np.empty((0, self.out_window, len(asked)), dtype=np.float32)
+
+        if self._accepts_device_tensor:
+            codes_t = torch.from_numpy(np.ascontiguousarray(codes_arr, dtype=np.int8)).to(
+                self.device, non_blocking=True
+            )
+            idx = codes_t.to(torch.long)
+            idx = torch.where((idx >= 0) & (idx < 4), idx, 4)
+            x: Any = self._get_device_ohe_lut()[idx].permute(0, 2, 1).contiguous()
+        else:
+            safe = np.where((codes_arr >= 0) & (codes_arr < 4), codes_arr, 4)
+            x = np.ascontiguousarray(np.transpose(_OHE_LUT[safe], (0, 2, 1)))
+
+        out = self.predict_padded(x, asked, rc_average=self.rc_average)
+        raw_vals = [out[h] for h in asked]
+        all_tensors = all(isinstance(v, torch.Tensor) for v in raw_vals)
+
+        if all_tensors:
+            dev = raw_vals[0].device
+            t_cols: list[torch.Tensor] = []
+            for h, v in zip(asked, raw_vals, strict=True):
+                t = v.detach().float()
+                if t.device != dev:
+                    t = t.to(dev)
+                if t.ndim == 1 and t.shape[0] == n:
+                    t = t[:, None].expand(n, self.out_window)
+                elif t.ndim == 2 and t.shape == (n, self.out_window):
+                    pass
+                else:
+                    raise ValueError(
+                        f"Head {h!r} returned shape {tuple(t.shape)} for {n} windows; "
+                        f"expected ({n}, {self.out_window}) or ({n},)"
+                    )
+                t_cols.append(t)
+            return torch.stack(t_cols, dim=-1)
+
+        np_cols: list[np.ndarray] = []
+        for h, v in zip(asked, raw_vals, strict=True):
+            if isinstance(v, torch.Tensor):
+                a = v.detach().float().cpu().numpy()
+            else:
+                a = np.asarray(v)
+            if a.ndim == 1 and a.shape[0] == n:
+                a = np.broadcast_to(a[:, None], (n, self.out_window))
+            elif a.ndim == 2 and a.shape == (n, self.out_window):
+                pass
+            else:
                 raise ValueError(
-                    f"Head {h!r} gives {a.ndim - 1}-D output per window, not a profile of bins; "
-                    "register it with pymisha_nn.gvtrack_create_model, which reads a "
-                    "one-value-per-window head as a function of intervals."
+                    f"Head {h!r} returned shape {a.shape} for {n} windows; "
+                    f"expected ({n}, {self.out_window}) or ({n},)"
                 )
-            cols.append(a)
-        return np.stack(cols, axis=-1)
+            np_cols.append(a)
+        return np.stack(np_cols, axis=-1)
 
     def _autocast_ctx(self):
         enabled = self.amp_dtype is not None and self.device.type in ("cuda", "cpu")
@@ -235,17 +314,17 @@ class ModelRunner:
 
     def _combine_rc_dict(
         self,
-        fwd: dict[str, np.ndarray],
-        rev: dict[str, np.ndarray],
+        fwd: dict[str, Any],
+        rev: dict[str, Any],
         heads: Sequence[str],
-    ) -> dict[str, np.ndarray]:
+    ) -> dict[str, Any]:
         """Average forward and RC outputs, flipping spatial axes and swapping paired heads."""
-        out: dict[str, np.ndarray] = {}
+        out: dict[str, Any] = {}
         for h in heads:
             a = fwd[h]
             partner = self.rc_swap_pairs.get(h, h)
             b = rev[partner]
             if b.ndim >= 2:
-                b = b[..., ::-1]
+                b = b.flip(-1) if isinstance(b, torch.Tensor) else b[..., ::-1]
             out[h] = 0.5 * (a + b)
         return out

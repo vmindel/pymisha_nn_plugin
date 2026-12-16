@@ -82,16 +82,43 @@ def _extract_head_from_raw(raw: Any, head: str) -> torch.Tensor | np.ndarray:
         return raw[:, ch]
     raise KeyError(f"Cannot resolve head {head!r} on tensor output of shape {getattr(raw, 'shape', None)}")
 
-def _to_numpy_2d_or_1d(val: Any) -> np.ndarray:
+def _as_device_float_tensor(
+    x: np.ndarray | torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, bool]:
+    """Convert input batch to a contiguous float32 tensor on *device*.
+
+    Returns ``(x_t, want_tensor)`` where ``want_tensor`` is True when the caller
+    passed a ``torch.Tensor`` (so outputs stay on device without a host round-trip).
+    """
+    if isinstance(x, torch.Tensor):
+        t = x
+        if t.device != device or t.dtype != torch.float32:
+            t = t.to(device=device, dtype=torch.float32, non_blocking=True)
+        if not t.is_contiguous():
+            t = t.contiguous()
+        return t, True
+    t = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32)).to(
+        device, non_blocking=True
+    )
+    return t, False
+
+
+def _to_tensor_2d_or_1d(val: Any, device: torch.device) -> torch.Tensor:
     if isinstance(val, torch.Tensor):
-        arr = val.detach().float().cpu().numpy()
+        t = val.detach().float()
+        if t.device != device:
+            t = t.to(device, non_blocking=True)
     else:
-        arr = np.asarray(val, dtype=np.float32)
-    if arr.ndim == 3 and arr.shape[1] == 1:
-        arr = arr[:, 0, :]
-    elif arr.ndim == 2 and arr.shape[1] == 1:
-        arr = arr[:, 0]
-    return arr
+        t = torch.from_numpy(np.ascontiguousarray(val, dtype=np.float32)).to(
+            device, non_blocking=True
+        )
+    if t.ndim == 3 and t.shape[1] == 1:
+        t = t[:, 0, :]
+    elif t.ndim == 2 and t.shape[1] == 1:
+        t = t[:, 0]
+    return t
+
 
 class GenericPyTorchRunner(ModelRunner):
     """Wrap any PyTorch ``nn.Module`` or callable into a ``ModelRunner``.
@@ -100,6 +127,8 @@ class GenericPyTorchRunner(ModelRunner):
     (``"0"``), a channel (``"ch:2"``) or ``"default"``. ``source_opts`` are
     ``track_names``, ``rc_average``, ``batch_size``, ``stride`` and ``cache_key`` (see ``ModelRunner``).
     """
+
+    _accepts_device_tensor = True
 
     def __init__(
         self,
@@ -131,39 +160,41 @@ class GenericPyTorchRunner(ModelRunner):
             self.model.to(self.device)
             self.model.eval()
 
-    def _run_raw(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, np.ndarray]:
+    def _run_raw(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, torch.Tensor]:
         with torch.inference_mode(), self._autocast_ctx():
             raw = self.model(x_t)
             if self.output_transform is not None:
                 raw = self.output_transform(raw)
-        out: dict[str, np.ndarray] = {}
+        out: dict[str, torch.Tensor] = {}
         for h in heads:
-            out[h] = _to_numpy_2d_or_1d(_extract_head_from_raw(raw, h))
+            out[h] = _to_tensor_2d_or_1d(_extract_head_from_raw(raw, h), self.device)
         return out
 
     def predict_windows(
         self,
-        x_np: np.ndarray,
+        x_np: np.ndarray | torch.Tensor,
         heads: Sequence[str],
         *,
         rc_average: bool = False,
-    ) -> dict[str, np.ndarray]:
+    ) -> dict[str, Any]:
         needed = sorted(
             set(heads)
             | ({self.rc_swap_pairs[h] for h in heads if h in self.rc_swap_pairs} if rc_average else set())
         )
-        x_t = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(
-            self.device, non_blocking=True
-        )
+        x_t, want_tensor = _as_device_float_tensor(x_np, self.device)
         fwd = self._run_raw(x_t, needed)
         self.n_forward_passes += 1
-        self.n_windows_scored += len(x_np)
+        self.n_windows_scored += len(x_t)
         if not rc_average:
-            return {h: fwd[h] for h in heads}
-        x_rc = x_t.flip(dims=(1, 2))
-        rev = self._run_raw(x_rc, needed)
-        self.n_forward_passes += 1
-        return self._combine_rc_dict(fwd, rev, heads)
+            res = {h: fwd[h] for h in heads}
+        else:
+            x_rc = x_t.flip(dims=(1, 2))
+            rev = self._run_raw(x_rc, needed)
+            self.n_forward_passes += 1
+            res = self._combine_rc_dict(fwd, rev, heads)
+        if want_tensor:
+            return res
+        return {h: t.detach().cpu().numpy() for h, t in res.items()}
 
 # ---------------------------------------------------------------------------
 # CutHeadV4 biophysical 2D ChEC-seq runner
@@ -418,6 +449,8 @@ class CutHeadV4Runner(ModelRunner):
           batch composition).
     """
 
+    _accepts_device_tensor = True
+
     def __init__(
         self,
         model_or_path: Any,
@@ -592,7 +625,7 @@ class CutHeadV4Runner(ModelRunner):
         out[2] = log_bR
         return tuple(out)
 
-    def _forward_windows_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, np.ndarray]:
+    def _forward_windows_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, torch.Tensor]:
         self._check_bias_center_for_heads(heads)
         need_biophys_count = ("log1p_count" in heads) and (self._count_head_mode != "linear")
         need_physics = need_biophys_count or any(
@@ -642,7 +675,7 @@ class CutHeadV4Runner(ModelRunner):
                     if "G_local" in heads:
                         g_w = self.model.bank.g(self.cond).float()
                         raw["G_local"] = torch.einsum("k,bkl->bl", g_w, occ_dna[:, :, sl].float())
-                return {h: raw[h].detach().cpu().numpy() for h in heads}
+                return {h: raw[h].detach().float() for h in heads}
 
             base = self._compute_base_fields(x_t)
             if len(base) < 7:
@@ -713,33 +746,35 @@ class CutHeadV4Runner(ModelRunner):
                     if "P" in heads:
                         raw["P"] = P_total[:, sl].float()
 
-        return {h: raw[h].detach().cpu().numpy() for h in heads}
+        return {h: raw[h].detach().float() for h in heads}
 
     def predict_windows(
         self,
-        x_np: np.ndarray,
+        x_np: np.ndarray | torch.Tensor,
         heads: Sequence[str],
         *,
         rc_average: bool = False,
-    ) -> dict[str, np.ndarray]:
+    ) -> dict[str, Any]:
         for h in heads:
             _validate_cuthead_head(h, self._K, has_bank=self._has_bank)
         needed = sorted(
             set(heads)
             | ({self.rc_swap_pairs[h] for h in heads if h in self.rc_swap_pairs} if rc_average else set())
         )
-        x_t = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(
-            self.device, non_blocking=True
-        )
+        x_t, want_tensor = _as_device_float_tensor(x_np, self.device)
         fwd = self._forward_windows_once(x_t, needed)
         self.n_forward_passes += 1
-        self.n_windows_scored += len(x_np)
+        self.n_windows_scored += len(x_t)
         if not rc_average:
-            return {h: fwd[h] for h in heads}
-        x_rc = x_t.flip(dims=(1, 2))
-        rev = self._forward_windows_once(x_rc, needed)
-        self.n_forward_passes += 1
-        return self._combine_rc_dict(fwd, rev, heads)
+            res = {h: fwd[h] for h in heads}
+        else:
+            x_rc = x_t.flip(dims=(1, 2))
+            rev = self._forward_windows_once(x_rc, needed)
+            self.n_forward_passes += 1
+            res = self._combine_rc_dict(fwd, rev, heads)
+        if want_tensor:
+            return res
+        return {h: t.detach().cpu().numpy() for h, t in res.items()}
 
 # ---------------------------------------------------------------------------
 # Cherimoya 0.2.x / 0.3.x runner
@@ -841,6 +876,8 @@ class CherimoyaRunner(ModelRunner):
     - ``"profile_counts"``: ``profile_prob * expm1(count)`` (predicted 1 bp counts)
     """
 
+    _accepts_device_tensor = True
+
     def __init__(
         self,
         model_or_path: Any,
@@ -927,7 +964,7 @@ class CherimoyaRunner(ModelRunner):
         heads: Sequence[str],
         *,
         is_rc: bool = False,
-    ) -> dict[str, np.ndarray]:
+    ) -> dict[str, torch.Tensor]:
         for h in heads:
             _validate_cherimoya_head(h)
         sel_track = self._rc_partner_track_idx if is_rc else self.track_idx
@@ -961,105 +998,215 @@ class CherimoyaRunner(ModelRunner):
                     out["profile_prob"] = prob
                 if "profile_counts" in heads:
                     out["profile_counts"] = prob * torch.expm1(y_cnt).clamp(min=0.0).unsqueeze(-1)
-        return {h: out[h].detach().cpu().numpy() for h in heads}
+        return {h: out[h].detach().float() for h in heads}
 
     def predict_windows(
         self,
-        x_np: np.ndarray,
+        x_np: np.ndarray | torch.Tensor,
         heads: Sequence[str],
         *,
         rc_average: bool = False,
-    ) -> dict[str, np.ndarray]:
+    ) -> dict[str, Any]:
         for h in heads:
             _validate_cherimoya_head(h)
-        x_t = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(
-            self.device, non_blocking=True
-        )
+        x_t, want_tensor = _as_device_float_tensor(x_np, self.device)
         fwd = self._run_once(x_t, heads, is_rc=False)
         self.n_forward_passes += 1
-        self.n_windows_scored += len(x_np)
+        self.n_windows_scored += len(x_t)
         if not rc_average:
-            return fwd
-        x_rc = x_t.flip(dims=(1, 2))
-        rev = self._run_once(x_rc, heads, is_rc=True)
-        self.n_forward_passes += 1
-        return self._combine_rc_dict(fwd, rev, heads)
+            res = fwd
+        else:
+            x_rc = x_t.flip(dims=(1, 2))
+            rev = self._run_once(x_rc, heads, is_rc=True)
+            self.n_forward_passes += 1
+            res = self._combine_rc_dict(fwd, rev, heads)
+        if want_tensor:
+            return res
+        return {h: t.detach().cpu().numpy() for h, t in res.items()}
 
 # ---------------------------------------------------------------------------
 # Public registration functions
 # ---------------------------------------------------------------------------
 
+_TRACK_REDUCES = frozenset({"avg", "mean", "sum", "max", "min", "first", "last", "stddev", "std"})
+
+
+def _reduce_1d(vals: np.ndarray, func: str) -> float:
+    arr = np.asarray(vals, dtype=np.float64)
+    fin = arr[~np.isnan(arr)]
+    if fin.size == 0:
+        return float("nan")
+    if func in ("avg", "mean"):
+        return float(np.mean(fin))
+    if func == "sum":
+        return float(np.sum(fin))
+    if func == "max":
+        return float(np.max(fin))
+    if func == "min":
+        return float(np.min(fin))
+    if func == "first":
+        return float(fin[0])
+    if func == "last":
+        return float(fin[-1])
+    if func in ("stddev", "std"):
+        return float(np.std(fin, ddof=1)) if fin.size > 1 else float("nan")
+    raise ValueError(f"Unsupported track-input reduce={func!r}; supported: {sorted(_TRACK_REDUCES)}")
+
+
 class _WindowFunction:
-    """A pymisha function source: one value per interval, the ``head`` of ``runner`` on the
-    window of ``runner.in_window_bp`` bp centred on the interval's midpoint
-    (``(start + end) // 2``). Used for heads that give one value per window and for
-    track-input runners, which pymisha's model source does not cover. Windows past a
-    chromosome end are zero-padded (``fill_nan`` for track inputs)."""
+    """A pymisha function source for multi-track input models (``input_type='tracks'``).
+
+    Evaluates ``head`` of ``runner`` on the window of ``runner.in_window_bp`` bp centred on
+    each interval's midpoint (``(start + end) // 2``). Supports both scalar ``(B,)`` heads and
+    1D spatial ``(B, out_window)`` heads (slicing the output bins overlapping the query
+    interval and reducing with ``reduce``). Windows past a chromosome end are padded with
+    ``fill_nan``.
+    """
 
     def __init__(
         self,
         runner: ModelRunner,
         head: str,
-        tracks: Sequence[str] | None = None,
+        tracks: Sequence[str],
         fill_nan: float = 0.0,
-        widen: tuple[int, int] = (0, 0),
+        reduce: str = "avg",
     ) -> None:
+        if reduce not in _TRACK_REDUCES:
+            raise ValueError(
+                f"Unsupported reduce={reduce!r} for input_type='tracks'; "
+                f"supported: {sorted(_TRACK_REDUCES)}"
+            )
         self.runner = runner
         self.head = head
-        self.tracks = None if tracks is None else list(tracks)
+        self.tracks = list(tracks)
         self.fill_nan = float(fill_nan)
-        # (left, right) bp the intervals were widened by (sshift/eshift) so that pymisha passes
-        # the edits that meet the whole window; undone before the window is placed.
-        self.widen = widen
+        self.reduce = reduce
 
-    def windows(self, chroms: np.ndarray, starts: np.ndarray, chrom_sizes: dict[str, int]) -> np.ndarray:
-        import pymisha as pm
-
-        w = self.runner.in_window_bp
-        if self.tracks is None:
-            return extract_seq_windows_onehot(pm, chroms, starts, w, chrom_sizes=chrom_sizes)
-        return extract_track_windows_tensor(
-            pm, self.tracks, chroms, starts, w,
-            binsize=self.runner.in_bin_size, fill_nan=self.fill_nan, chrom_sizes=chrom_sizes,
-        )
-
-    def __call__(self, intervals: Any, edits: Any = None, anchor: str | None = "center") -> np.ndarray:
+    def __call__(self, intervals: Any) -> np.ndarray:
         import pymisha as pm
 
         r = self.runner
+        n = len(intervals)
+        if n == 0:
+            return np.empty(0, dtype=np.float64)
         chroms = intervals["chrom"].astype(str).to_numpy(dtype=object)
-        s = intervals["start"].to_numpy(dtype=np.int64) + self.widen[0]
-        e = intervals["end"].to_numpy(dtype=np.int64) - self.widen[1]
-        win_starts = (s + e) // 2 - r.in_window_bp // 2
+        s = intervals["start"].to_numpy(dtype=np.int64)
+        e = intervals["end"].to_numpy(dtype=np.int64)
+        valid = e > s
+        out = np.full(n, np.nan, dtype=np.float64)
+        if not np.any(valid):
+            return out
+
+        v_idx = np.flatnonzero(valid)
+        chroms_v = chroms[v_idx]
+        s_v = s[v_idx]
+        e_v = e[v_idx]
+        centers_v = (s_v + e_v) // 2
+        win_starts_v = centers_v - r.in_window_bp // 2
         sizes = get_chrom_sizes(pm)
-        out = np.empty(len(s), dtype=np.float64)
-        for lo in range(0, len(s), r.batch_size):
-            hi = lo + r.batch_size
-            ed = None if edits is None else edits[(edits["row"] >= lo) & (edits["row"] < hi)]
-            if ed is not None and len(ed):
-                # edits that meet the window (pymisha passes them by row of this call);
-                # anchor=None: the edits already keep the length, so any anchor reads the same
-                ws = win_starts[lo:hi]
-                wins = pd.DataFrame({"chrom": chroms[lo:hi], "start": ws, "end": ws + r.in_window_bp})
-                x = pm.gseq_extract_edited(wins, ed.assign(row=ed["row"] - lo), anchor=anchor or "left",
-                                           onehot=True, pad=True, device="cpu").numpy()
+        out_bin = r.out_bin_size
+        out_win = r.out_window
+        left_out = (out_win // 2) * out_bin
+
+        for lo in range(0, len(v_idx), r.batch_size):
+            hi = min(lo + r.batch_size, len(v_idx))
+            x = extract_track_windows_tensor(
+                pm,
+                self.tracks,
+                chroms_v[lo:hi],
+                win_starts_v[lo:hi],
+                r.in_window_bp,
+                binsize=r.in_bin_size,
+                fill_nan=self.fill_nan,
+                chrom_sizes=sizes,
+            )
+            raw_v = r.predict_padded(x, [self.head], rc_average=False)[self.head]
+            v = raw_v.detach().cpu().numpy() if isinstance(raw_v, torch.Tensor) else np.asarray(raw_v)
+            if v.ndim == 1:
+                out[v_idx[lo:hi]] = v
+            elif v.ndim == 2:
+                if v.shape[1] != out_win:
+                    raise ValueError(
+                        f"Head {self.head!r} returned shape {v.shape}; expected ({hi - lo}, {out_win})"
+                    )
+                c_b = centers_v[lo:hi]
+                s_b = s_v[lo:hi]
+                e_b = e_v[lo:hi]
+                out_starts = c_b - left_out
+                for i in range(hi - lo):
+                    rel_s = int((s_b[i] - out_starts[i]) // out_bin)
+                    rel_e = int((e_b[i] - out_starts[i] + out_bin - 1) // out_bin)
+                    rel_s = max(0, min(out_win, rel_s))
+                    rel_e = max(0, min(out_win, rel_e))
+                    if rel_e <= rel_s:
+                        c_bin = min(max(int((c_b[i] - out_starts[i]) // out_bin), 0), out_win - 1)
+                        sl_vals = v[i, c_bin : c_bin + 1]
+                    else:
+                        sl_vals = v[i, rel_s:rel_e]
+                    out[v_idx[lo + i]] = _reduce_1d(sl_vals, self.reduce)
             else:
-                x = self.windows(chroms[lo:hi], win_starts[lo:hi], sizes)
-            v = np.asarray(r.predict_padded(x, [self.head], rc_average=r.rc_average)[self.head])
-            if v.ndim != 1:
-                raise ValueError(f"Head {self.head!r} gives {v.ndim - 1}-D output per window, not one value")
-            out[lo:hi] = v
+                raise ValueError(
+                    f"Head {self.head!r} gives {v.ndim - 1}-D output per window; expected 0-D or 1-D"
+                )
         return out
 
-def _probe_head(runner: ModelRunner, head: str, n_channels: int) -> int:
-    """Output dimensions per window of ``head`` (0: one value, 1: a profile), from one all-zero
-    input window. Raises ValueError for an unknown head."""
+
+def _probe_head(
+    runner: ModelRunner,
+    head: str,
+    n_channels: int,
+    *,
+    check_out_window: bool = False,
+) -> int:
+    """Output dimensions per window of ``head`` (0: one value, 1: a profile).
+
+    Built-in ``CutHeadV4Runner`` and ``CherimoyaRunner`` are classified statically with
+    zero GPU forward passes. Generic / custom runners are probed once with an all-zero
+    window (without affecting ``n_forward_passes`` / ``n_windows_scored``) and cached in
+    ``runner._head_dims``. Raises ``ValueError`` for unknown heads or mismatched shapes.
+    """
+    if isinstance(runner, CutHeadV4Runner):
+        _validate_cuthead_head(head, runner._K, has_bank=runner._has_bank)
+        runner._check_bias_center_for_heads([head])
+        return 0 if head in _CUTHEAD_SCALAR_HEADS else 1
+    if isinstance(runner, CherimoyaRunner):
+        _validate_cherimoya_head(head)
+        return 0 if head == "count" else 1
+
+    cached = runner._head_dims.get(head)
+    if cached is not None:
+        return cached
+
+    saved_passes = runner.n_forward_passes
+    saved_windows = runner.n_windows_scored
     x = np.zeros((1, n_channels, runner.in_window), dtype=np.float32)
     try:
         out = runner.predict_windows(x, [head])
     except KeyError as exc:
         raise ValueError(str(exc.args[0]) if exc.args else str(exc)) from None
-    return int(np.asarray(out[head]).ndim) - 1
+    finally:
+        runner.n_forward_passes = saved_passes
+        runner.n_windows_scored = saved_windows
+
+    val = out[head]
+    shape = tuple(val.shape) if isinstance(val, torch.Tensor) else np.asarray(val).shape
+    if len(shape) == 1 and shape[0] == 1:
+        dim = 0
+    elif len(shape) == 2 and shape[0] == 1:
+        if check_out_window and shape[1] != runner.out_window:
+            raise ValueError(
+                f"Head {head!r} returned shape {shape} for 1 window; "
+                f"expected (1, {runner.out_window}) to match out_window={runner.out_window}"
+            )
+        dim = 1
+    else:
+        raise ValueError(
+            f"Head {head!r} returned shape {shape} for 1 window; "
+            f"expected (1,) or (1, {runner.out_window})"
+        )
+    runner._head_dims[head] = dim
+    return dim
+
 
 def _func_of(reduce: str) -> str:
     """pymisha ``func`` for a ``reduce`` name (``mean`` is pymisha's ``avg``)."""
@@ -1069,6 +1216,7 @@ def _func_of(reduce: str) -> str:
             f"got {reduce!r}"
         )
     return "avg" if reduce.lower() == "mean" else reduce.lower()
+
 
 def _set_source_opt(runner: ModelRunner, name: str, value: Any) -> None:
     """Set ``rc_average`` / ``batch_size`` on a runner. Once the runner has virtual tracks a
@@ -1085,6 +1233,7 @@ def _set_source_opt(runner: ModelRunner, name: str, value: Any) -> None:
             "it applies to every virtual track of the runner"
         )
     setattr(runner, name, value)
+
 
 def gvtrack_create_model(
     vtrack_name: str,
@@ -1114,21 +1263,20 @@ def gvtrack_create_model(
     virtual track, and return the runner (pass it again to register more heads; heads of
     one runner share its forward passes).
 
-    A head that gives a profile of bins is registered as a pymisha model source:
-    ``pm.gvtrack_create(vtrack_name, runner, head=head, func=reduce, stride=stride)``, so
-    pymisha places the windows (see ``pm.gvtrack_create``). A head that gives one value per
-    window, and any head of a track-input model (``input_type='tracks'``, which must give one
-    value per window), is registered as a pymisha function source (:class:`_WindowFunction`):
-    the window centred on each iterator interval.
+    Every sequence-input head (``input_type='seq'``) — both 1D profiles and scalar
+    one-value-per-window heads — is registered as a native pymisha model source:
+    ``pm.gvtrack_create(vtrack_name, runner, head=head, func=reduce, stride=stride)``.
+    Scalar heads are broadcast across the runner's ``out_window`` bins inside ``score()``,
+    so profile and scalar heads share one GPU forward pass, pymisha's session cache
+    (``cache_key``), ``edits=`` sequence knockouts, and ``pm.gextract_variants``.
 
-    ``reduce`` is the pymisha virtual track function (``mean`` = ``avg``); ``reduce`` and
-    ``stride`` apply to profile heads only. ``rc_average``
-    and ``batch_size`` belong to the runner (defaults False and 128).
+    Multi-track input models (``input_type='tracks'``) are registered as pymisha function
+    sources (:class:`_WindowFunction`) supporting both scalar ``(B,)`` and 1D spatial
+    ``(B, out_window)`` outputs.
 
-    ``edits`` / ``anchor`` (``pm.gvtrack_create``'s): the head reads the genome with the edits
-    applied, for sequence-input heads only. For a one-value head the function source applies
-    them to its window; its intervals are widened to cover the window so that pymisha passes
-    every edit the window meets.
+    ``reduce`` is the pymisha virtual track function (``mean`` = ``avg``); ``reduce='sum'``
+    is rejected on scalar heads. ``rc_average`` and ``batch_size`` belong to the runner
+    (defaults False and 128). ``edits`` / ``anchor`` apply to sequence-input heads only.
     """
     import pymisha as pm
 
@@ -1206,27 +1354,32 @@ def gvtrack_create_model(
             raise ValueError("tracks must be a non-empty list of track names when input_type='tracks'")
         if runner.rc_average:
             raise ValueError("rc_average=True is only valid for input_type='seq'")
-        if _probe_head(runner, head, len(tracks)) != 0:
-            raise ValueError(
-                f"Head {head!r} of a track-input model gives a profile; only one value per window "
-                "is supported for input_type='tracks'"
-            )
         if edits is not None:
             raise ValueError("edits apply to sequence input, not to input_type='tracks'")
-        pm.gvtrack_create(vtrack_name, _WindowFunction(runner, head, tracks, fill_nan), sshift=sshift, eshift=eshift)
+        if func not in _TRACK_REDUCES:
+            raise ValueError(
+                f"Unsupported reduce={reduce!r} for input_type='tracks'; "
+                f"supported: {sorted(_TRACK_REDUCES)}"
+            )
+        head_dim = _probe_head(runner, head, len(tracks), check_out_window=True)
+        if head_dim == 0 and func == "sum":
+            raise ValueError(
+                f"reduce={reduce!r} cannot be used on one-value-per-window head {head!r}; use 'mean'/'avg'"
+            )
+        pm.gvtrack_create(
+            vtrack_name,
+            _WindowFunction(runner, head, tracks, fill_nan, reduce=func),
+            sshift=sshift,
+            eshift=eshift,
+        )
         runner._has_vtracks = True
         return runner
 
-    if _probe_head(runner, head, 4) == 0:
-        if edits is None:
-            pm.gvtrack_create(vtrack_name, _WindowFunction(runner, head), sshift=sshift, eshift=eshift)
-        else:
-            h = runner.in_window_bp // 2
-            widen = (h, runner.in_window_bp - h)
-            pm.gvtrack_create(vtrack_name, _WindowFunction(runner, head, widen=widen), sshift=sshift - widen[0],
-                              eshift=eshift + widen[1], edits=edits, anchor=anchor)
-        runner._has_vtracks = True
-        return runner
+    head_dim = _probe_head(runner, head, 4, check_out_window=True)
+    if head_dim == 0 and func == "sum":
+        raise ValueError(
+            f"reduce={reduce!r} cannot be used on one-value-per-window head {head!r}; use 'mean'/'avg'"
+        )
 
     added = head not in runner.track_names
     if added:
@@ -1240,6 +1393,7 @@ def gvtrack_create_model(
         raise
     runner._has_vtracks = True
     return runner
+
 
 def _register_heads(
     runner: ModelRunner,
@@ -1268,6 +1422,7 @@ def _register_heads(
         raise
     return done
 
+
 def gvtrack_create_cuthead(
     prefix: str,
     model_or_path: Any,
@@ -1283,12 +1438,15 @@ def gvtrack_create_cuthead(
     stride: int | None = None,
     sshift: int = 0,
     eshift: int = 0,
+    edits: pd.DataFrame | None = None,
+    anchor: str | None = "center",
     cuthead_pkg_dir: str | None = None,
 ) -> tuple[CutHeadV4Runner, list[str]]:
     """Register one or more biophysical ``CutHeadV4`` virtual tracks sharing one runner.
 
-    Profile heads are pymisha model source heads (``stride`` applies to them); the scalar
-    heads (``log1p_count``, ``log_phys_rate``) read the window centred on each interval.
+    Both profile heads and scalar heads (``log1p_count``, ``log_phys_rate``) are native
+    pymisha model source heads sharing forward passes, ``stride``, ``cache_key``,
+    ``edits=``, and ``pm.gextract_variants``.
     """
     if isinstance(model_or_path, CutHeadV4Runner):
         if bias_center is not _UNSET and bias_center is not None:
@@ -1319,14 +1477,15 @@ def gvtrack_create_cuthead(
 
     def reduce_of(h: str) -> str:
         if h in _CUTHEAD_SCALAR_HEADS:
-            return "mean"   # one value per interval
+            return "mean"   # one value per window, broadcast across out_window bins
         return reduce.get(h, "mean") if isinstance(reduce, dict) else reduce
 
     names = _register_heads(
         runner, prefix, heads, reduce_of, rc_average=rc_average, batch_size=batch_size,
-        stride=stride, sshift=sshift, eshift=eshift,
+        stride=stride, sshift=sshift, eshift=eshift, edits=edits, anchor=anchor,
     )
     return runner, names
+
 
 def gvtrack_create_cherimoya(
     prefix: str,
@@ -1345,12 +1504,14 @@ def gvtrack_create_cherimoya(
     stride: int | None = None,
     sshift: int = 0,
     eshift: int = 0,
+    edits: pd.DataFrame | None = None,
+    anchor: str | None = "center",
     allow_unsafe_pickle: bool = False,
 ) -> tuple[CherimoyaRunner, list[str]]:
     """Register Cherimoya 1D model virtual tracks sharing one runner.
 
-    Profile heads are pymisha model source heads; ``count`` reads the window centred on
-    each interval.
+    Both profile heads and ``count`` are native pymisha model source heads sharing
+    forward passes, ``stride``, ``cache_key``, ``edits=``, and ``pm.gextract_variants``.
     """
     if isinstance(model_or_path, CherimoyaRunner):
         base_runner = model_or_path
@@ -1391,11 +1552,11 @@ def gvtrack_create_cherimoya(
 
     def reduce_of(h: str) -> str:
         if h == "count":
-            return "mean"   # one value per interval
+            return "mean"   # one value per window, broadcast across out_window bins
         return reduce.get(h, "sum") if isinstance(reduce, dict) else reduce
 
     names = _register_heads(
         runner, prefix, heads, reduce_of, rc_average=rc_average, batch_size=batch_size,
-        stride=stride, sshift=sshift, eshift=eshift,
+        stride=stride, sshift=sshift, eshift=eshift, edits=edits, anchor=anchor,
     )
     return runner, names

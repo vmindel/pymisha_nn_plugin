@@ -1,6 +1,6 @@
 # `pymisha_nn` User Guide
 
-How to run PyTorch CNNs (`CutHeadV4`, `Cherimoya`, or your own DNA / multi-track `nn.Module`) **live on GPU inside `pymisha`** - usable directly in `gextract`, `gextract_torch`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, `glookup`, `gpartition`, `gextract_variants`, and `device="cuda"` verbs. Needs the first `pymisha` release after 0.30.2 (model and function virtual track sources).
+How to run PyTorch CNNs (`CutHeadV4`, `Cherimoya`, or your own DNA / multi-track `nn.Module`) **live on GPU inside `pymisha`** - usable directly in `gextract`, `gextract_torch`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, `glookup`, `gpartition`, `gextract_variants`, and `device="cuda"` verbs. Requires `pymisha >= 0.31.0` (tested against `0.32.1`).
 
 ---
 
@@ -46,15 +46,15 @@ pm.gsetroot("/home/labs/barkailab/vovam/mm10")
 2. **Register heads as virtual tracks:** `pm.gvtrack_create("klf5_G", runner, head="G")`, or the helpers `pmnn.gvtrack_create_model` / `gvtrack_create_cuthead` / `gvtrack_create_cherimoya`, which build the runner and call `pm.gvtrack_create` for you.
 3. **Query it like any misha track:** pass the vtrack names to `pm.gextract`, `pm.gextract_torch`, `pm.gscreen`, `pm.gcor`, `pm.gsummary`, `pm.gquantiles`, `pm.gdist`, `pm.glookup`, `pm.gpartition` or `pm.gextract_variants` (including `device="cuda"`).
 
-Heads registered on the same runner share its forward passes: a query that reads `klf5_G` and `klf5_O` runs the model once per window and keeps both heads. The runner computes every profile head in its `track_names` on each call.
+Heads registered on the same runner share its forward passes: a query that reads `klf5_log1p_count`, `klf5_G`, and `klf5_O` runs the model once per window and keeps all three heads. `pymisha` passes `heads=` to `runner.score(codes, heads=...)`, so only the heads referenced by the query are computed (e.g., querying `klf5_G` alone skips physics and other unused heads).
 
-Heads that give one value per window (`log1p_count`, Cherimoya `count`, any scalar output of your own model) and every head of a track-input model are registered by the helpers as a `pymisha` function source instead: each iterator interval gets the window centred on its midpoint. These run their own forward passes, separate from the profile heads.
+Scalar sequence heads (`log1p_count`, `log_phys_rate`, Cherimoya `count`, or any `(B,)` scalar output of your own sequence model) are broadcast across `runner.out_window` bins inside `score()`, so they are native `pymisha` model source heads — sharing forward passes, `cache_key` session caching, `edits=`, and `pm.gextract_variants` with profile heads. Multi-track input models (`input_type="tracks"`) are registered as `pymisha` function sources supporting both scalar `(B,)` and 1D spatial `(B, out_window)` outputs.
 
 ---
 
 ## 3. Where the Windows Go
 
-`pymisha` places the windows of a profile head (see `pm.gvtrack_create`):
+`pymisha` places the windows of every sequence-input head (profile and scalar; see `pm.gvtrack_create`):
 
 | Iterator | Windows |
 |---|---|
@@ -63,7 +63,7 @@ Heads that give one value per window (`log1p_count`, Cherimoya `count`, any scal
 
 - The **stride** (`stride=` on `gvtrack_create` / the helpers, or the runner's `stride`) defaults to the whole output span (1000 bp for `CutHeadV4` / `Cherimoya`): each bin is predicted once. A smaller stride (a multiple of the output bin size) runs more windows and keeps, for each bin, the window whose output centre is nearest, so bins sit further from window edges.
 - Every forward pass is at the model's training length (2114 bp for `CutHeadV4`), so `CheriBlock` LayerNorm statistics are as in training.
-- The output must have an even number of bins (its centre is a bin boundary).
+- Both even and odd output bin counts (`out_window`) are supported by `pymisha >= 0.31.0`.
 - `rc_average=True` on the runner averages forward and reverse-complement predictions inside `score`, swapping strand-paired heads (`rc_swap_pairs`).
 
 ---
@@ -118,8 +118,7 @@ runner, vtracks = pmnn.gvtrack_create_cuthead(
     amp_dtype="bf16",
     batch_size=256,
 )
-# Profile heads (G, P_motif, O, A, occ_dna:0) are heads of `runner`, a pymisha model source;
-# log1p_count reads the 2114 bp window centred on each interval.
+# All 6 heads (including scalar log1p_count) share one native pymisha model source and forward passes.
 
 # Also create a normal misha vtrack for the observed KLF5 ChEC-seq track
 pm.gvtrack_create(
@@ -132,7 +131,7 @@ pm.gvtrack_create(
 peaks = pm.gintervals_import_bed("my_peaks.bed", keep_order=True)
 peaks = pm.gintervals_normalize(peaks, 300)
 
-# Extract all model heads + observed signal in one query (the profile heads share forward passes)
+# Extract all model heads + observed signal in one query (all 6 model heads share one forward pass)
 df = (
     pm.gextract(
         [*vtracks, "np.log1p(np.where(np.isnan(obs_klf5), 0, obs_klf5))"],
@@ -204,7 +203,7 @@ Plug in any `nn.Module` (or Python callable) that accepts a float32 tensor `(B, 
 runner = pmnn.GenericPyTorchRunner(
     my_cnn,                     # nn.Module or callable(x_tensor) -> Tensor | tuple | dict
     in_window=2114,
-    out_window=1000,            # defaults to in_window; must be an even number of bins
+    out_window=1000,            # defaults to in_window; even or odd bin counts supported
     out_bin_size=1,             # bp per output bin (e.g. 32 for Borzoi-like models)
     track_names=["profile", "second_head"],  # dict keys, tuple indices ("0"), channels ("ch:2"), or "default"
     rc_average=True,            # average forward + reverse-complement predictions
@@ -226,7 +225,7 @@ A multi-layer PyTorch CNN operating on existing `pymisha` tracks (direct deep-le
 
 ```python
 # `my_track_cnn` takes (B, C, L_bins) where C = len(tracks) and L_bins = window // track_binsize,
-# and returns one value per window (B,). Each iterator interval gets the window centred on it.
+# and returns either (B,) or (B, out_window) (reduced over overlapping bins with reduce=).
 pmnn.gvtrack_create_model(
     "epi_cnn",
     model=my_track_cnn,
@@ -238,6 +237,7 @@ pmnn.gvtrack_create_model(
     track_binsize=20,           # bin size of input tracks in bp
     window=2000,                # 100 bins of 20 bp
     fill_nan=0.0,               # NaN replacement before feeding the CNN
+    reduce="mean",              # reducer for spatial (B, out_window) outputs
     device="cuda",
     batch_size=256,
 )
@@ -249,7 +249,7 @@ scores = pm.gextract("epi_cnn", intervals=peaks, iterator=peaks)
 
 ### Recipe 5: Live GPU Variant Scoring & ISM (`pm.gextract_variants`)
 
-A profile head scores an explicit table of variants: each row gets one window centred on it, unedited for `.ref` and with the substitution for `.alt`, so the difference is the variant's effect alone. With `variants=None` every substitution inside the row itself is scored. Heads that give one value per window (function sources) are refused by `gextract_variants`.
+Both profile and scalar sequence heads score an explicit table of variants: each row gets one window centred on it, unedited for `.ref` and with the substitution for `.alt`, so the difference is the variant's effect alone. With `variants=None` every substitution inside the row itself is scored.
 
 ```python
 pmnn.gvtrack_create_cuthead("klf5_g", ckpt, heads="G", device="cuda", batch_size=256)
@@ -274,17 +274,18 @@ ism = pd.DataFrame([(p, r, a) for p, r in zip(pos, ref) for a in "ACGT" if a != 
 ism_df = pm.gextract_variants("klf5_g", intervals=summit_iv, variants=ism, iterator=summit_iv)
 ```
 
-**In-silico knockouts and other edits (`edits=`).** A profile head registered with `edits=` predicts an edited genome, next to the reference prediction and to observed tracks in one `gextract`. The edits come from `pymisha`'s `gseq_edit_*` builders (shuffle, implant, insert, delete, transplant, reverse complement), which take intervals:
+**In-silico knockouts and other edits (`edits=`).** Any sequence head (profile or scalar) registered with `edits=` predicts an edited genome, next to the reference prediction and to observed tracks in one `gextract`. The edits come from `pymisha`'s `gseq_edit_*` builders (shuffle, implant, insert, delete, transplant, reverse complement), which take intervals:
 
 ```python
-runner = pmnn.CutHeadV4Runner(ckpt, device="cuda", batch_size=256, track_names=["G"])
+runner = pmnn.CutHeadV4Runner(ckpt, device="cuda", batch_size=256, track_names=["G", "log1p_count"])
 ko = pm.gseq_edit_shuffle(motif_sites, k=2, seed=60427)   # one shuffled site per row of motif_sites
 pm.gvtrack_create("g", runner, head="G")
 pm.gvtrack_create("g_ko", runner, head="G", edits=ko)
-pm.gextract(["g", "g_ko", "g_ko - g"], intervals=peaks, iterator=peaks)
+pm.gvtrack_create("cnt_ko", runner, head="log1p_count", edits=ko)
+pm.gextract(["g", "g_ko", "g_ko - g", "cnt_ko"], intervals=peaks, iterator=peaks)
 ```
 
-Only the windows that reach an edit are scored again. A head with one value per window takes the same table through the helper: `pmnn.gvtrack_create_model("g_count_ko", runner, head="count", edits=ko)` (its window centred on each interval is read with the edits; not for track-input models, and not cached).
+Only the windows that reach an edit are scored again. `pmnn.gvtrack_create_model`, `gvtrack_create_cuthead`, and `gvtrack_create_cherimoya` also accept `edits=` and `anchor=` directly.
 
 ---
 
@@ -352,5 +353,5 @@ with pm.gwith_vtracks():
 - **`pm.gquantiles` / `pm.gcor` return shapes:** pass `percentiles=` (never `probs=`); `gquantiles` returns a `pandas.Series` (index with `.iloc[0]`) and `gcor` returns a 1D NumPy array (extract scalar with `float(cor[0])`).
 - **Standard vtrack helpers & validation:** `pm.gvtrack_ls()`, `pm.gvtrack_info("klf5_G")`, `pm.gvtrack_iterator("klf5_G", sshift=-100, eshift=100)`, `pm.gvtrack_rm("klf5_G")`, `pm.gvtrack_clear()`, and `pm.gwith_vtracks()` (on `pymisha >= 0.28`) all work, and vtrack names follow `pymisha`'s clash validation (existing tracks and interval sets cannot be shadowed). `pm.gvtrack_filter(...)` masks part of a model vtrack as for any track. `pm.gvtrack_iterator(..., dim=)` (2D projection) is refused for model vtracks.
 - **First-call warmup:** Expect ~8-10 s once per session for `CheriBlock` Triton JIT compilation.
-- **Check GPU stats anytime:** `runner.n_forward_passes`, `runner.n_windows_scored` (reset with `runner.reset_stats()`). `pymisha` scores one all-N window per query to learn the output size, so counts include it.
-- **Session cache of predictions:** a runner loaded from a checkpoint path has a `cache_key` (the file's path, size and modification time, with `rc_average`, `amp_dtype`, the device type and the adapter's selection such as `cond`), so `pymisha` keeps each scored window's output in host memory and later queries (another `reduce`, another iterator, an edited genome over the same loci) score only windows not seen before. For a model object pass `cache_key=` to the runner (any hashable value that identifies the weights); without it nothing is cached. `runner.cache_key = None` switches it off, `pm.gvtrack_cache_clear()` empties the cache, `pm.CONFIG["model_cache_size"]` bounds it (bytes, 0 = off). Change the key if you change a model's weights in place. A `CutHeadV4Runner` with `bias_center="batch"` is never cached. Heads with one value per window are not cached.
+- **Check GPU stats anytime:** `runner.n_forward_passes`, `runner.n_windows_scored` (reset with `runner.reset_stats()`). `pymisha` probes one all-N window once per runner object (cached until `seq_len`, `bin_size`, `track_names`, or `cache_key` change) to learn the output geometry.
+- **Session cache of predictions:** a runner loaded from a checkpoint path has a `cache_key` (the file's path, size and modification time, with `rc_average`, `amp_dtype`, the device type and the adapter's selection such as `cond`), so `pymisha` keeps each scored window's output (both profile and scalar heads) in host memory and later queries (another `reduce`, another iterator, an edited genome over the same loci) score only windows not seen before. For a model object pass `cache_key=` to the runner (any hashable value that identifies the weights); without it nothing is cached (and `gextract_torch(..., device="cuda")` keeps tensors on GPU zero-copy). `runner.cache_key = None` switches it off, `pm.gvtrack_cache_clear()` empties the cache, `pm.CONFIG["model_cache_size"]` bounds it (bytes, 0 = off). Change the key if you change a model's weights in place. A `CutHeadV4Runner` with `bias_center="batch"` is never cached.
