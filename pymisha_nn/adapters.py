@@ -4,21 +4,30 @@ Provides:
 - ``GenericPyTorchRunner``: wraps any PyTorch ``nn.Module`` or Python callable
   for DNA-sequence or multi-track CNNs.
 - ``CutHeadV4Runner``: first-class adapter for biophysical ``CutHeadV4`` models
-  (exposing ``log1p_count``, ``G``, ``G_local``, ``P_motif``, ``P``, ``P_nuc``,
-  ``O``, ``A``, ``E``, ``lam_int``, ``log_beta_L``, ``log_beta_R``,
-  ``log_beta_L_raw``, ``log_beta_R_raw``, ``occ_dna:k``, ``prob_left``,
-  ``prob_right``, ``log_phys_rate``), with deterministic frozen bias centering
-  for legacy ``batch``-centered checkpoints and support for legacy, ``exact``,
-  ``exact_joint``, biophysical count-head, and bank-free checkpoints.
+  (exposing ``log1p_count``, ``G``, ``G_local``, ``G_tilde``, ``P_motif``, ``P``,
+  ``P_nuc``, ``h_nuc``, ``u_P``, ``h_P``, ``O``, ``A``, ``E``, ``lam_int``,
+  ``log_beta_L``, ``log_beta_R``, ``log_beta_L_raw``, ``log_beta_R_raw``,
+  ``occ_dna:k``, ``prob_left``, ``prob_right``, ``log_phys_rate``, plus v0.7.0
+  multiscale heads ``G_pil``, ``G_18``, ``G_55``, ``G_tether``, ``G_total``,
+  ``G_eff``, ``G_reg_local``, ``p_plus_pil``, and gauge-invariant ``G_*_tilde``),
+  with a fast backbone-free path for DNA-only heads, native
+  ``predict_tracks(rc_average=True)`` parity, deterministic frozen bias centering
+  for legacy ``batch``-centered checkpoints, and support for legacy, ``exact``,
+  ``exact_joint``, biophysical/v2 count-head, bank-free, multiscale, and wide-trunk
+  checkpoints.
 - ``CherimoyaRunner``: adapter for Cherimoya 0.2.x / 0.3.x checkpoints
   (including multi-group / stranded ``signal_groups`` models with proper
   strand-swapping RC averaging and weights-only-first loading).
-- ``gvtrack_create_model``, ``gvtrack_create_cuthead``, ``gvtrack_create_cherimoya``.
+- ``gvtrack_create_model``, ``gvtrack_create_cuthead``, ``gvtrack_create_cuthead_models``,
+  ``discover_cuthead_runs``, ``gvtrack_create_cherimoya``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
+import dataclasses
+import glob
 import inspect
 import numbers
 import os
@@ -210,13 +219,36 @@ _CUTHEAD_BIAS_CENTERED_HEADS = {
 }
 _CUTHEAD_BANK_ONLY_HEADS = {"occ_dna_max", "occ_dna_sum"}
 _CUTHEAD_SCALAR_HEADS = {"log1p_count", "log_phys_rate"}
+_CUTHEAD_MULTISCALE_DRIVE_HEADS = {
+    "G_pil",
+    "G_18",
+    "G_55",
+    "G_tether",
+    "G_total",
+    "G_eff",
+    "G_reg_local",
+}
+_CUTHEAD_MULTISCALE_TILDE_HEADS = {
+    "G_pil_tilde",
+    "G_18_tilde",
+    "G_55_tilde",
+    "G_tether_tilde",
+    "G_total_tilde",
+    "G_eff_tilde",
+}
+_CUTHEAD_MULTISCALE_ONLY_HEADS = _CUTHEAD_MULTISCALE_DRIVE_HEADS | _CUTHEAD_MULTISCALE_TILDE_HEADS
+_CUTHEAD_STRAND_HEADS = {"p_plus_pil"}
 _CUTHEAD_1D_HEADS = {
     "G",
     "G_local",
+    "G_tilde",
     "O",
     "P",
     "P_motif",
     "P_nuc",
+    "h_nuc",
+    "u_P",
+    "h_P",
     "E",
     "A",
     "lam_int",
@@ -229,6 +261,31 @@ _CUTHEAD_1D_HEADS = {
     "occ_dna_max",
     "occ_dna_sum",
 }
+_CUTHEAD_BACKBONE_HEADS = frozenset({
+    "log1p_count",
+    "O",
+    "G",
+    "P",
+    "P_motif",
+    "h_P",
+    "P_nuc",
+    "h_nuc",
+    "E",
+    "A",
+    "lam_int",
+    "prob_left",
+    "prob_right",
+    "log_phys_rate",
+})
+_CUTHEAD_TILDE_BASE = {
+    "G_tilde": "G_local",
+    "G_pil_tilde": "G_pil",
+    "G_18_tilde": "G_18",
+    "G_55_tilde": "G_55",
+    "G_tether_tilde": "G_tether",
+    "G_total_tilde": "G_total",
+    "G_eff_tilde": "G_eff",
+}
 _CUTHEAD_RC_SWAPS = {
     "log_beta_L": "log_beta_R",
     "log_beta_R": "log_beta_L",
@@ -237,6 +294,7 @@ _CUTHEAD_RC_SWAPS = {
     "prob_left": "prob_right",
     "prob_right": "prob_left",
 }
+
 
 def _import_cuthead_v4(cuthead_pkg_dir: str | None = None):
     try:
@@ -250,26 +308,122 @@ def _import_cuthead_v4(cuthead_pkg_dir: str | None = None):
         from cuthead_v4 import CutHeadV4
         return CutHeadV4
 
-def _validate_cuthead_head(head: str, K: int, *, has_bank: bool = True) -> None:
+
+def _resolve_cuthead_checkpoint_path(path: str | os.PathLike[str]) -> str:
+    """Resolve a CutHeadV4 checkpoint file path or run/model directory to its ``.best.pt`` file."""
+    p = os.fspath(path)
+    if os.path.isfile(p):
+        return p
+    if os.path.isdir(p):
+        norm = os.path.normpath(p)
+        base = os.path.basename(norm)
+        for cand in (
+            os.path.join(norm, "model", f"{base}.best.pt"),
+            os.path.join(norm, "model", "best.pt"),
+            os.path.join(norm, f"{base}.best.pt"),
+            os.path.join(norm, "best.pt"),
+        ):
+            if os.path.isfile(cand):
+                return cand
+        for search_dir in (os.path.join(norm, "model"), norm):
+            if os.path.isdir(search_dir):
+                matches = sorted(glob.glob(os.path.join(search_dir, "*.best.pt")))
+                if len(matches) == 1:
+                    return matches[0]
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"Multiple .best.pt checkpoints found in {search_dir!r}: {matches}. "
+                        "Pass an explicit checkpoint path or use gvtrack_create_cuthead_models()."
+                    )
+        raise FileNotFoundError(f"No CutHeadV4 .best.pt checkpoint found under directory {p!r}")
+    return p
+
+
+def discover_cuthead_runs(run_root: str | os.PathLike[str]) -> dict[str, str]:
+    """Discover trained ``CutHeadV4`` run subdirectories under *run_root*.
+
+    Inspects immediate non-hidden subdirectories of *run_root* (sorted by name) and returns
+    ``{run_name: resolved_best_pt_path}`` for each directory containing a ``model/*.best.pt``,
+    ``model/best.pt``, or top-level ``*.best.pt`` / ``best.pt`` checkpoint. Non-model helper
+    directories (such as ``configs``, ``jobs``, ``logs``, ``summary``) are skipped.
+    """
+    root = os.fspath(run_root)
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"CutHeadV4 run directory not found: {root!r}")
+    runs: dict[str, str] = {}
+    for entry in sorted(os.listdir(root)):
+        if entry.startswith("."):
+            continue
+        entry_dir = os.path.join(root, entry)
+        if not os.path.isdir(entry_dir):
+            continue
+        has_model_dir = os.path.isdir(os.path.join(entry_dir, "model"))
+        has_direct_pt = os.path.isfile(os.path.join(entry_dir, "best.pt")) or bool(
+            glob.glob(os.path.join(entry_dir, "*.best.pt"))
+        )
+        if not (has_model_dir or has_direct_pt):
+            continue
+        try:
+            ckpt = _resolve_cuthead_checkpoint_path(entry_dir)
+        except FileNotFoundError:
+            continue
+        runs[entry] = ckpt
+    if not runs:
+        raise ValueError(
+            f"No CutHeadV4 run subdirectories with .best.pt checkpoints found in {root!r}"
+        )
+    return runs
+
+
+def _validate_cuthead_head(
+    head: str,
+    K: int,
+    *,
+    has_bank: bool = True,
+    is_multiscale: bool = False,
+    has_pillar_strand: bool = False,
+) -> None:
     if not isinstance(head, str) or not head:
         raise ValueError(f"CutHeadV4 head must be a non-empty string, got {head!r}")
-    if not has_bank and (head in _CUTHEAD_BANK_ONLY_HEADS or head.startswith("occ_dna:")):
-        raise ValueError(
-            f"CutHeadV4 head {head!r} requires a motif-bank model (model.bank is None)"
-        )
+    if head in _CUTHEAD_BANK_ONLY_HEADS or head.startswith("occ_dna:"):
+        if not has_bank:
+            raise ValueError(
+                f"CutHeadV4 head {head!r} requires a motif-bank model (model.bank is None)"
+            )
+        if head.startswith("occ_dna:"):
+            idx_str = head.split(":", 1)[1]
+            if not idx_str.isdigit():
+                raise ValueError(f"Invalid occ_dna filter index in {head!r}; expected 'occ_dna:<0..{K - 1}>'")
+            idx = int(idx_str)
+            if 0 <= idx < K:
+                return
+            raise ValueError(f"occ_dna filter index {idx} out of range [0, {K})")
+        return
+    if head in _CUTHEAD_MULTISCALE_ONLY_HEADS:
+        if not is_multiscale:
+            raise ValueError(
+                f"CutHeadV4 head {head!r} requires a multiscale checkpoint (head_mode='multiscale')"
+            )
+        return
+    if head in _CUTHEAD_STRAND_HEADS:
+        if not has_pillar_strand:
+            raise ValueError(
+                f"CutHeadV4 head {head!r} requires a multiscale or single-pillar checkpoint"
+            )
+        return
     if head in _CUTHEAD_SCALAR_HEADS or head in _CUTHEAD_1D_HEADS:
         return
-    if head.startswith("occ_dna:"):
-        idx_str = head.split(":", 1)[1]
-        if not idx_str.isdigit():
-            raise ValueError(f"Invalid occ_dna filter index in {head!r}; expected 'occ_dna:<0..{K - 1}>'")
-        idx = int(idx_str)
-        if 0 <= idx < K:
-            return
-        raise ValueError(f"occ_dna filter index {idx} out of range [0, {K})")
+    supported = set(_CUTHEAD_SCALAR_HEADS | _CUTHEAD_1D_HEADS)
+    if not has_bank:
+        supported -= _CUTHEAD_BANK_ONLY_HEADS
+    if is_multiscale:
+        supported |= _CUTHEAD_MULTISCALE_ONLY_HEADS
+    if has_pillar_strand:
+        supported |= _CUTHEAD_STRAND_HEADS
+    bank_hint = f" or 'occ_dna:<0..{K - 1}>'" if has_bank else ""
     raise ValueError(
-        f"Unknown CutHeadV4 head {head!r}. Supported: "
-        f"{sorted(_CUTHEAD_SCALAR_HEADS | _CUTHEAD_1D_HEADS)} or 'occ_dna:<0..{K - 1}>'"
+        f"Unknown CutHeadV4 head {head!r}. Supported for this model: "
+        f"{sorted(supported)}{bank_hint}"
     )
 
 def _resolve_cuthead_cond(model: Any, cond: int | str) -> int:
@@ -362,7 +516,7 @@ def calibrate_cuthead_bias_center(
         if dev.type == "cuda" and not torch.cuda.is_available():
             dev = torch.device("cpu")
         CutHeadV4 = _import_cuthead_v4(cuthead_pkg_dir)
-        model = CutHeadV4.load(str(model_or_path), device=str(dev))
+        model = CutHeadV4.load(_resolve_cuthead_checkpoint_path(model_or_path), device=str(dev))
         bias_mod = model.mnase_bias.to(dev)
         bias_mod.eval()
     else:
@@ -464,7 +618,7 @@ class CutHeadV4Runner(ModelRunner):
     ) -> None:
         ckpt_path: str | None = None
         if isinstance(model_or_path, (str, os.PathLike)):
-            ckpt_path = str(model_or_path)
+            ckpt_path = _resolve_cuthead_checkpoint_path(model_or_path)
             CutHeadV4 = _import_cuthead_v4(cuthead_pkg_dir)
             dev_str = str(device)
             if dev_str.startswith("cuda") and not torch.cuda.is_available():
@@ -473,8 +627,9 @@ class CutHeadV4Runner(ModelRunner):
         else:
             model = model_or_path
 
+        in_win = int(getattr(model, "in_window", 2114))
         super().__init__(
-            in_window=2114,
+            in_window=in_win,
             out_window=1000,
             out_bin_size=1,
             device=device,
@@ -490,9 +645,14 @@ class CutHeadV4Runner(ModelRunner):
         # Triton megakernels never re-JIT for every tail batch size.
         self.pad_batch = self.device.type == "cuda"
 
+        self._slice_start = int(getattr(self.model, "slice_start", max(0, (in_win - 2114) // 2)))
         self.cond = _resolve_cuthead_cond(self.model, cond)
         self._has_bank = getattr(self.model, "bank", None) is not None
         self._K = int(getattr(self.model, "K", 0)) if self._has_bank else 0
+        self._scale_params = dict(getattr(self.model, "scale_params", None) or {})
+        self._single_pillar = bool(getattr(self.model, "single_pillar", False))
+        self._is_multiscale = bool(self._scale_params) and not self._single_pillar
+        self._has_pillar_strand = bool(self._scale_params)
         self._count_head_mode = str(getattr(self.model, "count_head_mode", "linear"))
 
         # MNase bias centering policy: validate bias_center regardless of checkpoint mode
@@ -548,6 +708,8 @@ class CutHeadV4Runner(ModelRunner):
         phys_sig = inspect.signature(self.model.physics_c[self.cond].marginal_1d_probs)
         self._marginal_takes_log_r_sharp = "log_R_sharp" in phys_sig.parameters
         self._marginal_takes_log_w4 = "log_w4" in phys_sig.parameters
+        fc_sig = inspect.signature(self.model.forward_cond)
+        self._forward_cond_takes_compute_count = "compute_count" in fc_sig.parameters
 
     def _with_cond(self, new_cond: int) -> CutHeadV4Runner:
         """Create a lightweight weight-sharing view targeting *new_cond* without duplicating weights."""
@@ -571,9 +733,14 @@ class CutHeadV4Runner(ModelRunner):
         view._cache_off = self._cache_off
         view.model = self.model
         view.pad_batch = self.pad_batch
+        view._slice_start = self._slice_start
         view.cond = int(new_cond)
         view._has_bank = self._has_bank
         view._K = self._K
+        view._scale_params = dict(self._scale_params)
+        view._single_pillar = self._single_pillar
+        view._is_multiscale = self._is_multiscale
+        view._has_pillar_strand = self._has_pillar_strand
         view._count_head_mode = self._count_head_mode
         view._fixed_bias_mean = self._fixed_bias_mean
         view._requires_bias_center = self._requires_bias_center
@@ -605,6 +772,28 @@ class CutHeadV4Runner(ModelRunner):
         """Frozen MNase bias centering constant (None if model uses ema/none or legacy batch mode)."""
         return self._fixed_bias_mean
 
+    @property
+    def tether_to_bg_scale(self) -> float:
+        """Gauge-invariant tethered-to-background ratio ``sum(w_tether) / c_bg`` for ``self.cond``."""
+        phys = self.model.physics_c[self.cond]
+        if hasattr(phys, "tether_to_bg_tensor"):
+            return float(phys.tether_to_bg_tensor().detach().float().item())
+        if hasattr(phys, "scalars"):
+            return float(phys.scalars()["tether_to_bg_scale"])
+        return float(
+            (
+                F.softplus(phys.tether_w_raw.detach().float()).sum()
+                / F.softplus(phys.c_bg_raw.detach().float()).clamp(min=1e-8)
+            ).item()
+        )
+
+    def _local_dna(self, x_t: torch.Tensor) -> torch.Tensor:
+        if hasattr(self.model, "local_input"):
+            return self.model.local_input(x_t)
+        if self._slice_start > 0 and x_t.shape[-1] == self.in_window:
+            return x_t[:, :, self._slice_start : self._slice_start + 2114]
+        return x_t
+
     def _compute_mnase_bias(self, x_f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self._fixed_bias_mean is not None:
             log_bL = self.model.mnase_bias._raw(x_f)
@@ -612,141 +801,337 @@ class CutHeadV4Runner(ModelRunner):
             return log_bL - self._fixed_bias_mean, log_bR - self._fixed_bias_mean
         return self.model.mnase_bias(x_f)
 
-    def _compute_base_fields(self, x_t: torch.Tensor):
-        # Always delegate to the installed model's base_fields() and preserve its full
-        # return tuple (e.g. 7-tuple legacy or 8-tuple with h_lse, bank or local_heads,
-        # nuc hazard, coop), substituting only the calibrated bias pair when needed.
-        base = self.model.base_fields(x_t)
-        if self._fixed_bias_mean is None:
-            return base
-        log_bL, log_bR = self._compute_mnase_bias(x_t.float())
+    def _replace_base_bias(
+        self, base: Any, log_bL: torch.Tensor, log_bR: torch.Tensor
+    ) -> Any:
+        if dataclasses.is_dataclass(base):
+            return dataclasses.replace(base, log_bL=log_bL, log_bR=log_bR)
         out = list(base)
         out[1] = log_bL
         out[2] = log_bR
         return tuple(out)
 
-    def _forward_windows_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, torch.Tensor]:
-        self._check_bias_center_for_heads(heads)
+    def _compute_base_fields(self, x_t: torch.Tensor):
+        # Always delegate to the installed model's base_fields() and preserve its full
+        # return object (e.g. BaseFields dataclass with extras, or legacy 7/8-tuple),
+        # substituting only the calibrated bias pair when needed.
+        base = self.model.base_fields(x_t)
+        if self._fixed_bias_mean is None:
+            return base
+        log_bL, log_bR = self._compute_mnase_bias(self._local_dna(x_t).float())
+        return self._replace_base_bias(base, log_bL, log_bR)
+
+    def _extract_scale_dict_tracks(
+        self, local_slot: Any, sl: slice
+    ) -> dict[str, torch.Tensor]:
+        if (
+            self._has_pillar_strand
+            and isinstance(local_slot, tuple)
+            and len(local_slot) >= 3
+            and isinstance(local_slot[2], dict)
+        ):
+            scales = {k: v[:, self.cond, sl].float() for k, v in local_slot[2].items()}
+            if self._is_multiscale and all(k in scales for k in ("G_pil", "G_18", "G_55")):
+                l1_18 = float(getattr(self.model, "l1_18_mult", 1.25))
+                l1_55 = float(getattr(self.model, "l1_55_mult", 1.50))
+                scales["G_reg_local"] = (
+                    scales["G_pil"] + l1_18 * scales["G_18"] + l1_55 * scales["G_55"]
+                )
+            return scales
+        return {}
+
+    def _populate_tilde_heads(
+        self,
+        raw: dict[str, torch.Tensor],
+        heads: Sequence[str],
+        drives: dict[str, torch.Tensor],
+    ) -> None:
+        if not any(h in _CUTHEAD_TILDE_BASE for h in heads):
+            return
+        scale = self.tether_to_bg_scale
+        for h in heads:
+            base_key = _CUTHEAD_TILDE_BASE.get(h)
+            if base_key is not None:
+                raw[h] = drives[base_key].float() * scale
+
+    def _forward_dna_only(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, torch.Tensor]:
+        """Fast backbone-free path for strictly local DNA heads (MNase bias, bank, local_heads)."""
+        sl = slice(557, 1557)
+        raw: dict[str, torch.Tensor] = {}
+        x_loc = self._local_dna(x_t)
+
+        with torch.inference_mode(), self._autocast_ctx():
+            if "log_beta_L_raw" in heads or "log_beta_R_raw" in heads:
+                x_loc_f = x_loc.float()
+                if "log_beta_L_raw" in heads:
+                    raw["log_beta_L_raw"] = self.model.mnase_bias._raw(x_loc_f)[:, sl].float()
+                if "log_beta_R_raw" in heads:
+                    raw["log_beta_R_raw"] = (
+                        self.model.mnase_bias._raw(x_loc_f.flip(dims=(1, 2))).flip(dims=(1,))[:, sl].float()
+                    )
+            if "log_beta_L" in heads or "log_beta_R" in heads:
+                lbL, lbR = self._compute_mnase_bias(x_loc.float())
+                if "log_beta_L" in heads:
+                    raw["log_beta_L"] = lbL[:, sl].float()
+                if "log_beta_R" in heads:
+                    raw["log_beta_R"] = lbR[:, sl].float()
+
+            need_local = any(
+                h not in {"log_beta_L", "log_beta_R", "log_beta_L_raw", "log_beta_R_raw"}
+                for h in heads
+            )
+            if need_local:
+                drives: dict[str, torch.Tensor] = {}
+                if self._has_bank:
+                    occ_dna = self.model.bank.occupancy_dna(x_loc)
+                    occ_sl = occ_dna[:, :, sl].float()
+                    if "occ_dna_max" in heads:
+                        raw["occ_dna_max"] = occ_sl.max(dim=1).values
+                    if "occ_dna_sum" in heads:
+                        raw["occ_dna_sum"] = occ_sl.sum(dim=1)
+                    for h in heads:
+                        if h.startswith("occ_dna:"):
+                            k = int(h.split(":", 1)[1])
+                            raw[h] = occ_sl[:, k, :]
+                    if "G_local" in heads or "G_tilde" in heads:
+                        g_w = self.model.bank.g(self.cond).float()
+                        g_loc = torch.einsum("k,bkl->bl", g_w, occ_sl)
+                        drives["G_local"] = g_loc
+                        if "G_local" in heads:
+                            raw["G_local"] = g_loc
+                    if "u_P" in heads:
+                        p_w = self.model.bank.p(self.cond).float()
+                        raw["u_P"] = torch.einsum("k,bkl->bl", p_w, occ_sl)
+                else:
+                    raw_local = self.model.local_heads.dna_raw(x_loc)
+                    if isinstance(raw_local, tuple) and len(raw_local) == 3:
+                        g_all, u_p_dna, _extra = raw_local
+                        g_loc = g_all[:, self.cond, sl].float()
+                        drives["G_local"] = g_loc
+                        if "G_local" in heads:
+                            raw["G_local"] = g_loc
+                        if "u_P" in heads:
+                            raw["u_P"] = u_p_dna[:, sl].float()
+                        scales = self._extract_scale_dict_tracks(raw_local, sl)
+                        drives.update(scales)
+                        for k, v in scales.items():
+                            if k in heads:
+                                raw[k] = v
+                    else:
+                        o_dummy = torch.ones(
+                            (len(x_loc), x_loc.shape[-1]), device=x_loc.device, dtype=torch.float32
+                        )
+                        g_loc_full, _, u_p_full, _, _ = self.model.local_heads.fields(
+                            raw_local, o_dummy, c=self.cond
+                        )
+                        g_loc = g_loc_full[:, sl].float()
+                        drives["G_local"] = g_loc
+                        if "G_local" in heads:
+                            raw["G_local"] = g_loc
+                        if "u_P" in heads:
+                            raw["u_P"] = u_p_full[:, sl].float()
+                self._populate_tilde_heads(raw, heads, drives)
+
+        return {h: raw[h].detach().float() for h in heads}
+
+    def _forward_from_base(
+        self, x_t: torch.Tensor, base: Any, heads: Sequence[str]
+    ) -> dict[str, torch.Tensor]:
+        """Evaluate *heads* from an already-computed ``base_fields`` container (inside inference_mode)."""
         need_biophys_count = ("log1p_count" in heads) and (self._count_head_mode != "linear")
         need_physics = need_biophys_count or any(
             h in {"E", "A", "lam_int", "prob_left", "prob_right", "log_phys_rate"}
             for h in heads
         )
         need_prob_marginals = any(h in {"prob_left", "prob_right"} for h in heads)
-        need_backbone = need_physics or any(
-            h in {"log1p_count", "O", "G", "P", "P_motif", "P_nuc"} for h in heads
-        ) or (not self._has_bank and "G_local" in heads)
-        need_centered_bias = need_physics or any(
-            h in {"log_beta_L", "log_beta_R"} for h in heads
-        )
         need_raw_bias = any(h in {"log_beta_L_raw", "log_beta_R_raw"} for h in heads)
-        need_occ = need_physics or any(
-            h in {"G", "G_local", "P", "P_motif", "occ_dna_max", "occ_dna_sum"}
-            or h.startswith("occ_dna:")
-            for h in heads
-        )
-        need_bank_fields = need_physics or any(
-            h in {"G", "G_local", "P", "P_motif"} for h in heads
-        )
 
         sl = slice(557, 1557)  # TRIM : TRIM + OUT_WINDOW
         raw: dict[str, torch.Tensor] = {}
 
-        with torch.inference_mode(), self._autocast_ctx():
-            if need_raw_bias:
-                lbL_raw = self.model.mnase_bias._raw(x_t.float())
-                if "log_beta_L_raw" in heads:
-                    raw["log_beta_L_raw"] = lbL_raw[:, sl].float()
-                if "log_beta_R_raw" in heads:
-                    lbR_raw = self.model.mnase_bias._raw(x_t.float().flip(dims=(1, 2))).flip(dims=(1,))
-                    raw["log_beta_R_raw"] = lbR_raw[:, sl].float()
-
-            if not need_backbone and not need_centered_bias:
-                if need_occ and self._has_bank:
-                    occ_dna = self.model.bank.occupancy_dna(x_t)
-                    if "occ_dna_max" in heads:
-                        raw["occ_dna_max"] = occ_dna[:, :, sl].float().max(dim=1).values
-                    if "occ_dna_sum" in heads:
-                        raw["occ_dna_sum"] = occ_dna[:, :, sl].float().sum(dim=1)
-                    for h in heads:
-                        if h.startswith("occ_dna:"):
-                            k = int(h.split(":", 1)[1])
-                            raw[h] = occ_dna[:, k, sl].float()
-                    if "G_local" in heads:
-                        g_w = self.model.bank.g(self.cond).float()
-                        raw["G_local"] = torch.einsum("k,bkl->bl", g_w, occ_dna[:, :, sl].float())
-                return {h: raw[h].detach().float() for h in heads}
-
-            base = self._compute_base_fields(x_t)
-            if len(base) < 7:
-                raise RuntimeError(
-                    f"Unsupported CutHeadV4.base_fields() return length {len(base)} (expected >= 7)"
+        if need_raw_bias:
+            x_loc_f = self._local_dna(x_t).float()
+            if "log_beta_L_raw" in heads:
+                raw["log_beta_L_raw"] = self.model.mnase_bias._raw(x_loc_f)[:, sl].float()
+            if "log_beta_R_raw" in heads:
+                raw["log_beta_R_raw"] = (
+                    self.model.mnase_bias._raw(x_loc_f.flip(dims=(1, 2))).flip(dims=(1,))[:, sl].float()
                 )
-            O, log_bL, log_bR, local_slot, P_nuc, _nuc_aux, h_pool = base[:7]
 
-            if "log1p_count" in heads and not need_physics:
-                raw["log1p_count"] = self.model.count_heads[self.cond](h_pool).squeeze(-1).float()
-            if "O" in heads:
-                raw["O"] = O[:, sl].float()
-            if "log_beta_L" in heads:
-                raw["log_beta_L"] = log_bL[:, sl].float()
-            if "log_beta_R" in heads:
-                raw["log_beta_R"] = log_bR[:, sl].float()
-            if self._has_bank:
-                if "occ_dna_max" in heads:
-                    raw["occ_dna_max"] = local_slot[:, :, sl].float().max(dim=1).values
-                if "occ_dna_sum" in heads:
-                    raw["occ_dna_sum"] = local_slot[:, :, sl].float().sum(dim=1)
-                for h in heads:
-                    if h.startswith("occ_dna:"):
-                        k = int(h.split(":", 1)[1])
-                        raw[h] = local_slot[:, k, sl].float()
+        if len(base) < 7:
+            raise RuntimeError(
+                f"Unsupported CutHeadV4.base_fields() return length {len(base)} (expected >= 7)"
+            )
+        O, log_bL, log_bR, local_slot, P_nuc, h_nuc, h_pool = base[:7]
 
-            if need_physics:
-                logits_2d, plc, tr = self.model.forward_cond(base, c=self.cond, return_tracks=True)
+        if "O" in heads:
+            raw["O"] = O[:, sl].float()
+        if "log_beta_L" in heads:
+            raw["log_beta_L"] = log_bL[:, sl].float()
+        if "log_beta_R" in heads:
+            raw["log_beta_R"] = log_bR[:, sl].float()
+        if self._has_bank:
+            if "occ_dna_max" in heads:
+                raw["occ_dna_max"] = local_slot[:, :, sl].float().max(dim=1).values
+            if "occ_dna_sum" in heads:
+                raw["occ_dna_sum"] = local_slot[:, :, sl].float().sum(dim=1)
+            for h in heads:
+                if h.startswith("occ_dna:"):
+                    k = int(h.split(":", 1)[1])
+                    raw[h] = local_slot[:, k, sl].float()
+
+        drives: dict[str, torch.Tensor] = {}
+        if need_physics:
+            fc_kw: dict[str, Any] = {"c": self.cond, "return_tracks": True}
+            if self._forward_cond_takes_compute_count:
+                fc_kw["compute_count"] = "log1p_count" in heads
+            logits_2d, plc, tr = self.model.forward_cond(base, **fc_kw)
+            if "log1p_count" in heads:
                 raw["log1p_count"] = plc.float()
-                for k in (
-                    "G", "G_local", "O", "P", "P_motif", "P_nuc",
-                    "E", "A", "lam_int", "log_beta_L", "log_beta_R", "log_phys_rate",
-                ):
+            for k in (
+                "G", "G_local", "O", "P", "P_motif", "P_nuc", "u_P", "h_P",
+                "E", "A", "lam_int", "log_beta_L", "log_beta_R", "log_phys_rate",
+                "G_pil", "G_18", "G_55", "G_tether", "G_total", "G_eff", "G_reg_local", "p_plus_pil",
+            ):
+                if k in tr and tr[k] is not None:
+                    val_f = tr[k].float()
                     if k in heads:
-                        raw[k] = tr[k].float()
-                if need_prob_marginals:
-                    phys = self.model.physics_c[self.cond]
-                    mkw: dict[str, Any] = {}
-                    if self._marginal_takes_log_r_sharp:
-                        mkw["log_R_sharp"] = tr.get("log_R_sharp")
-                    if self._marginal_takes_log_w4:
-                        mkw["log_w4"] = tr.get("log_w4")
-                    marg = phys.marginal_1d_probs(logits_2d, **mkw)
-                    if "prob_left" in heads:
-                        raw["prob_left"] = marg[:, 0, :].float()
-                    if "prob_right" in heads:
-                        raw["prob_right"] = marg[:, 1, :].float()
-            else:
-                if "P_nuc" in heads:
-                    raw["P_nuc"] = (
-                        P_nuc[:, sl] if P_nuc is not None else torch.zeros_like(O[:, sl])
-                    ).float()
-                if need_bank_fields:
-                    if self._has_bank:
-                        G_local, P_motif, _ = self.model.bank.fields(local_slot, O, c=self.cond)
-                    else:
-                        G_local, P_motif, _, _, _ = self.model.local_heads.fields(
-                            local_slot, O, c=self.cond
+                        raw[k] = val_f
+                    if k in ("G_local", "G_pil", "G_18", "G_55", "G_tether", "G_total", "G_eff"):
+                        drives[k] = val_f
+            if "h_nuc" in heads:
+                hn = tr.get("h_nuc")
+                if hn is not None:
+                    raw["h_nuc"] = hn.float()
+                elif h_nuc is not None:
+                    raw["h_nuc"] = h_nuc[:, sl].float()
+                else:
+                    raw["h_nuc"] = torch.zeros_like(O[:, sl]).float()
+            if ("u_P" in heads and "u_P" not in raw) or ("h_P" in heads and "h_P" not in raw):
+                if self._has_bank:
+                    if "u_P" in heads and "u_P" not in raw:
+                        raw["u_P"] = torch.einsum(
+                            "k,bkl->bl", self.model.bank.p(self.cond).float(), local_slot[:, :, sl].float()
                         )
-                    P_total = (1.0 - (1.0 - P_motif) * (1.0 - P_nuc)) if P_nuc is not None else P_motif
-                    G = O * G_local
-                    if "G" in heads:
-                        raw["G"] = G[:, sl].float()
-                    if "G_local" in heads:
-                        raw["G_local"] = G_local[:, sl].float()
-                    if "P_motif" in heads:
-                        raw["P_motif"] = P_motif[:, sl].float()
-                    if "P" in heads:
-                        raw["P"] = P_total[:, sl].float()
+                    if "h_P" in heads and "h_P" not in raw:
+                        _, _, Pk = self.model.bank.fields(local_slot, O, c=self.cond)
+                        raw["h_P"] = -torch.log1p(-Pk[:, :, sl].float().clamp(max=1.0 - 1e-5)).sum(dim=1)
+                else:
+                    _, _, u_p_full, h_p_full, _ = self.model.local_heads.fields(local_slot, O, c=self.cond)
+                    if "u_P" in heads and "u_P" not in raw:
+                        raw["u_P"] = u_p_full[:, sl].float()
+                    if "h_P" in heads and "h_P" not in raw:
+                        raw["h_P"] = h_p_full[:, sl].float()
+            if self._has_pillar_strand:
+                scales = self._extract_scale_dict_tracks(local_slot, sl)
+                for k, v in scales.items():
+                    drives.setdefault(k, v)
+                    if k in heads and k not in raw:
+                        raw[k] = v
+            self._populate_tilde_heads(raw, heads, drives)
+            if need_prob_marginals:
+                phys = self.model.physics_c[self.cond]
+                mkw: dict[str, Any] = {}
+                if self._marginal_takes_log_r_sharp:
+                    mkw["log_R_sharp"] = tr.get("log_R_sharp")
+                if self._marginal_takes_log_w4:
+                    mkw["log_w4"] = tr.get("log_w4")
+                marg = phys.marginal_1d_probs(logits_2d, **mkw)
+                if "prob_left" in heads:
+                    raw["prob_left"] = marg[:, 0, :].float()
+                if "prob_right" in heads:
+                    raw["prob_right"] = marg[:, 1, :].float()
+        else:
+            if "log1p_count" in heads:
+                raw["log1p_count"] = self.model.count_heads[self.cond](h_pool).squeeze(-1).float()
+            if "P_nuc" in heads:
+                raw["P_nuc"] = (
+                    P_nuc[:, sl] if P_nuc is not None else torch.zeros_like(O[:, sl])
+                ).float()
+            if "h_nuc" in heads:
+                raw["h_nuc"] = (
+                    h_nuc[:, sl] if h_nuc is not None else torch.zeros_like(O[:, sl])
+                ).float()
+            if self._has_pillar_strand:
+                scales = self._extract_scale_dict_tracks(local_slot, sl)
+                drives.update(scales)
+                for k, v in scales.items():
+                    if k in heads:
+                        raw[k] = v
+            if self._has_bank and "u_P" in heads:
+                raw["u_P"] = torch.einsum(
+                    "k,bkl->bl", self.model.bank.p(self.cond).float(), local_slot[:, :, sl].float()
+                )
+            need_fields = any(
+                h in {"G", "G_local", "G_tilde", "P", "P_motif", "h_P"} for h in heads
+            ) or (not self._has_bank and "u_P" in heads)
+            if need_fields:
+                if self._has_bank:
+                    G_local, P_motif, Pk = self.model.bank.fields(local_slot, O, c=self.cond)
+                    h_P = -torch.log1p(-Pk.float().clamp(max=1.0 - 1e-5)).sum(dim=1)
+                else:
+                    G_local, P_motif, u_P_dna, h_P, _ = self.model.local_heads.fields(
+                        local_slot, O, c=self.cond
+                    )
+                    if "u_P" in heads:
+                        raw["u_P"] = u_P_dna[:, sl].float()
+                P_total = (1.0 - (1.0 - P_motif) * (1.0 - P_nuc)) if P_nuc is not None else P_motif
+                G = O * G_local
+                drives["G_local"] = G_local[:, sl].float()
+                if "G" in heads:
+                    raw["G"] = G[:, sl].float()
+                if "G_local" in heads:
+                    raw["G_local"] = drives["G_local"]
+                if "P_motif" in heads:
+                    raw["P_motif"] = P_motif[:, sl].float()
+                if "P" in heads:
+                    raw["P"] = P_total[:, sl].float()
+                if "h_P" in heads:
+                    raw["h_P"] = h_P[:, sl].float()
+            self._populate_tilde_heads(raw, heads, drives)
 
         return {h: raw[h].detach().float() for h in heads}
+
+    def _forward_windows_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, torch.Tensor]:
+        self._check_bias_center_for_heads(heads)
+        if not any(h in _CUTHEAD_BACKBONE_HEADS for h in heads):
+            return self._forward_dna_only(x_t, heads)
+        with torch.inference_mode(), self._autocast_ctx():
+            base = self._compute_base_fields(x_t)
+            return self._forward_from_base(x_t, base, heads)
+
+    def _forward_windows_rc_native(
+        self, x_t: torch.Tensor, heads: Sequence[str]
+    ) -> dict[str, torch.Tensor]:
+        """Exact CutHeadV4.predict_tracks(..., rc_average=True): symmetrize backbone O/P_nuc before physics."""
+        with torch.inference_mode(), self._autocast_ctx():
+            base_f, base_r_partial = self.model.base_fields_rc_avg(x_t)
+            if self._fixed_bias_mean is not None:
+                lbL, lbR = self._compute_mnase_bias(self._local_dna(x_t).float())
+                base_f = self._replace_base_bias(base_f, lbL, lbR)
+                base_r_partial = self._replace_base_bias(
+                    base_r_partial, lbR.flip(dims=(-1,)), lbL.flip(dims=(-1,))
+                )
+            res = self._forward_from_base(x_t, base_f, heads)
+            if "log1p_count" in heads:
+                if self._count_head_mode == "linear":
+                    h_pool_r = base_r_partial.h_pool if dataclasses.is_dataclass(base_r_partial) else base_r_partial[6]
+                    plc_r = self.model.count_heads[self.cond](h_pool_r).squeeze(-1).float()
+                else:
+                    x_rc_loc = self._local_dna(x_t.flip(dims=(1, 2)))
+                    if self._has_bank:
+                        slot_r = self.model.bank.occupancy_dna(x_rc_loc)
+                    else:
+                        slot_r = self.model.local_heads.dna_raw(x_rc_loc)
+                    if dataclasses.is_dataclass(base_r_partial):
+                        base_r = dataclasses.replace(base_r_partial, local_slot=slot_r)
+                    else:
+                        tmp = list(base_r_partial)
+                        tmp[3] = slot_r
+                        base_r = tuple(tmp)
+                    _, plc_r, _ = self.model.forward_cond(base_r, c=self.cond, return_tracks=False)
+                res["log1p_count"] = 0.5 * (res["log1p_count"] + plc_r.detach().float())
+        return res
 
     def predict_windows(
         self,
@@ -756,22 +1141,45 @@ class CutHeadV4Runner(ModelRunner):
         rc_average: bool = False,
     ) -> dict[str, Any]:
         for h in heads:
-            _validate_cuthead_head(h, self._K, has_bank=self._has_bank)
-        needed = sorted(
-            set(heads)
-            | ({self.rc_swap_pairs[h] for h in heads if h in self.rc_swap_pairs} if rc_average else set())
-        )
+            _validate_cuthead_head(
+                h,
+                self._K,
+                has_bank=self._has_bank,
+                is_multiscale=self._is_multiscale,
+                has_pillar_strand=self._has_pillar_strand,
+            )
+        self._check_bias_center_for_heads(heads)
         x_t, want_tensor = _as_device_float_tensor(x_np, self.device)
-        fwd = self._forward_windows_once(x_t, needed)
-        self.n_forward_passes += 1
-        self.n_windows_scored += len(x_t)
+        need_backbone = any(h in _CUTHEAD_BACKBONE_HEADS for h in heads)
+        has_native_rc = hasattr(self.model, "base_fields_rc_avg")
+
         if not rc_average:
-            res = {h: fwd[h] for h in heads}
+            res = self._forward_windows_once(x_t, heads)
+            self.n_forward_passes += 1
+            self.n_windows_scored += len(x_t)
+        elif has_native_rc:
+            if not need_backbone:
+                res = self._forward_dna_only(x_t, heads)
+                self.n_forward_passes += 1
+                self.n_windows_scored += len(x_t)
+            else:
+                res = self._forward_windows_rc_native(x_t, heads)
+                self.n_forward_passes += 2
+                self.n_windows_scored += len(x_t)
         else:
+            needed = sorted(
+                set(heads)
+                | {self.rc_swap_pairs[h] for h in heads if h in self.rc_swap_pairs}
+            )
+            fwd = self._forward_windows_once(x_t, needed)
             x_rc = x_t.flip(dims=(1, 2))
             rev = self._forward_windows_once(x_rc, needed)
-            self.n_forward_passes += 1
+            self.n_forward_passes += 2
+            self.n_windows_scored += len(x_t)
             res = self._combine_rc_dict(fwd, rev, heads)
+            if "p_plus_pil" in heads:
+                res["p_plus_pil"] = 0.5 * (fwd["p_plus_pil"] + (1.0 - rev["p_plus_pil"].flip(-1)))
+
         if want_tensor:
             return res
         return {h: t.detach().cpu().numpy() for h, t in res.items()}
@@ -1166,7 +1574,13 @@ def _probe_head(
     ``runner._head_dims``. Raises ``ValueError`` for unknown heads or mismatched shapes.
     """
     if isinstance(runner, CutHeadV4Runner):
-        _validate_cuthead_head(head, runner._K, has_bank=runner._has_bank)
+        _validate_cuthead_head(
+            head,
+            runner._K,
+            has_bank=runner._has_bank,
+            is_multiscale=runner._is_multiscale,
+            has_pillar_strand=runner._has_pillar_strand,
+        )
         runner._check_bias_center_for_heads([head])
         return 0 if head in _CUTHEAD_SCALAR_HEADS else 1
     if isinstance(runner, CherimoyaRunner):
@@ -1472,7 +1886,13 @@ def gvtrack_create_cuthead(
 
     head_list = [heads] if isinstance(heads, str) else list(heads)
     for h in head_list:
-        _validate_cuthead_head(h, runner._K, has_bank=runner._has_bank)
+        _validate_cuthead_head(
+            h,
+            runner._K,
+            has_bank=runner._has_bank,
+            is_multiscale=runner._is_multiscale,
+            has_pillar_strand=runner._has_pillar_strand,
+        )
     runner._check_bias_center_for_heads(head_list)
 
     def reduce_of(h: str) -> str:
@@ -1485,6 +1905,148 @@ def gvtrack_create_cuthead(
         stride=stride, sshift=sshift, eshift=eshift, edits=edits, anchor=anchor,
     )
     return runner, names
+
+
+def gvtrack_create_cuthead_models(
+    models: Mapping[str, Any] | str | os.PathLike[str],
+    *,
+    names: Sequence[str] | Mapping[str, str] | None = None,
+    heads: str | Sequence[str] = ("log1p_count", "G", "P_motif", "O", "A"),
+    cond: int | str | Mapping[str, int | str] = _UNSET,
+    bias_center: str | float | None | Mapping[str, str | float | None] = _UNSET,
+    reduce: str | dict[str, str] = "mean",
+    rc_average: bool | None = None,
+    device: str | torch.device = "cuda",
+    amp_dtype: str | torch.dtype | None = None,
+    batch_size: int | None = None,
+    stride: int | None = None,
+    sshift: int = 0,
+    eshift: int = 0,
+    edits: pd.DataFrame | None = None,
+    anchor: str | None = "center",
+    cuthead_pkg_dir: str | None = None,
+) -> tuple[dict[str, CutHeadV4Runner], dict[str, list[str]]]:
+    """Register multiple ``CutHeadV4`` checkpoints / models in one atomic call.
+
+    Parameters
+    ----------
+    models : Mapping[str, Any] | path-like
+        Either a mapping ``{prefix: ckpt_or_run_dir_or_model_or_runner}``, or a parent run
+        directory scanned via :func:`discover_cuthead_runs` (e.g. a multi-construct ladder
+        directory containing ``<run>/model/<run>.best.pt`` subdirectories).
+    names : Sequence[str] | Mapping[str, str] | None, default None
+        Optional subset selector (list of keys from *models* / discovered runs) or rename
+        mapping ``{source_key: vtrack_prefix}``.
+    heads, cond, bias_center, ... :
+        Forwarded to :func:`gvtrack_create_cuthead` for each model. ``cond`` and
+        ``bias_center`` may also be mappings keyed by model prefix.
+
+    Returns
+    -------
+    runners : dict[str, CutHeadV4Runner]
+        Mapping ``{prefix: runner}`` in registration order.
+    vtracks : dict[str, list[str]]
+        Mapping ``{prefix: [vtrack_names...]}`` in registration order.
+
+    If registration fails for any model, all virtual tracks created earlier in this call
+    are removed automatically via ``pm.gvtrack_rm``.
+    """
+    import pymisha as pm
+
+    if isinstance(models, (str, os.PathLike)):
+        source: Mapping[str, Any] = discover_cuthead_runs(models)
+    elif isinstance(models, Mapping):
+        source = models
+    else:
+        raise TypeError(
+            f"models must be a Mapping[prefix, model_or_path] or a run-root directory path, "
+            f"got {type(models).__name__}"
+        )
+
+    if names is None:
+        spec: dict[str, Any] = dict(source)
+    elif isinstance(names, Mapping):
+        spec = {}
+        for src_key, dst_prefix in names.items():
+            if src_key not in source:
+                raise ValueError(
+                    f"Requested model {src_key!r} not found in available models {sorted(source.keys())}"
+                )
+            if dst_prefix in spec:
+                raise ValueError(f"Duplicate target prefix {dst_prefix!r} in names mapping")
+            spec[str(dst_prefix)] = source[src_key]
+    elif isinstance(names, (str, bytes)):
+        raise TypeError("names must be a sequence of model keys or a {source_key: prefix} mapping, not str")
+    else:
+        spec = {}
+        for src_key in names:
+            if src_key not in source:
+                raise ValueError(
+                    f"Requested model {src_key!r} not found in available models {sorted(source.keys())}"
+                )
+            if src_key in spec:
+                raise ValueError(f"Duplicate model key {src_key!r} in names")
+            spec[str(src_key)] = source[src_key]
+
+    if not spec:
+        raise ValueError("models must be non-empty")
+
+    single = isinstance(heads, str)
+    head_list = [heads] if single else list(heads)
+    if not head_list:
+        raise ValueError("heads must be non-empty")
+
+    seen_vts: set[str] = set()
+    for prefix in spec:
+        if not isinstance(prefix, str) or not _VTRACK_NAME_RE.match(prefix):
+            raise ValueError(
+                f"Invalid virtual track prefix {prefix!r}: must start with a letter "
+                "and contain only letters, digits, underscores, and dots"
+            )
+        for h in head_list:
+            if not isinstance(h, str) or not h:
+                raise ValueError(f"CutHeadV4 head must be a non-empty string, got {h!r}")
+            vt_name = prefix if single else f"{prefix}_{h.replace(':', '_')}"
+            if vt_name in seen_vts:
+                raise ValueError(f"Duplicate virtual track name {vt_name!r} in gvtrack_create_cuthead_models()")
+            seen_vts.add(vt_name)
+
+    runners: dict[str, CutHeadV4Runner] = {}
+    vtracks: dict[str, list[str]] = {}
+    created: list[str] = []
+    try:
+        for prefix, model_or_path in spec.items():
+            c_i = cond.get(prefix, _UNSET) if isinstance(cond, Mapping) else cond
+            bc_i = bias_center.get(prefix, _UNSET) if isinstance(bias_center, Mapping) else bias_center
+            runner, vt_names = gvtrack_create_cuthead(
+                prefix,
+                model_or_path,
+                heads=heads,
+                cond=c_i,
+                bias_center=bc_i,
+                reduce=reduce,
+                rc_average=rc_average,
+                device=device,
+                amp_dtype=amp_dtype,
+                batch_size=batch_size,
+                stride=stride,
+                sshift=sshift,
+                eshift=eshift,
+                edits=edits,
+                anchor=anchor,
+                cuthead_pkg_dir=cuthead_pkg_dir,
+            )
+            runners[prefix] = runner
+            vtracks[prefix] = vt_names
+            created.extend(vt_names)
+    except BaseException:
+        for vt in created:
+            try:
+                pm.gvtrack_rm(vt)
+            except Exception:
+                pass
+        raise
+    return runners, vtracks
 
 
 def gvtrack_create_cherimoya(

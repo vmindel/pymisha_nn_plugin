@@ -200,7 +200,7 @@ To integrate a custom model family, subclass `pmnn.ModelRunner` and implement `p
 
 `pymisha_nn` also ships optional built-in adapters:
 - **`gvtrack_create_cherimoya` / `CherimoyaRunner`** - 1D sequence-to-function `cherimoya` checkpoints (including multi-group stranded `signal_groups`, strand-swapping RC averaging, and `weights_only=True` loading).
-- **`gvtrack_create_cuthead` / `CutHeadV4Runner`** - biophysical 2D ChEC-seq `CutHeadV4` models.
+- **`gvtrack_create_cuthead` / `gvtrack_create_cuthead_models` / `CutHeadV4Runner`** - biophysical 2D ChEC-seq `CutHeadV4` models (including v0.7.0 multiscale drives, gauge-invariant `*_tilde` heads, fast DNA-only evaluation, native `predict_tracks(rc_average=True)` parity, and multi-checkpoint registration via `discover_cuthead_runs`).
 
 See [GUIDE.md](GUIDE.md) for detailed recipes and adapter-specific documentation.
 

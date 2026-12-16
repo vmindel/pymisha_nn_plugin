@@ -77,21 +77,31 @@ Scalar sequence heads (`log1p_count`, `log_phys_rate`, Cherimoya `count`, or any
 | Head | Shape | Meaning |
 |---|---|---|
 | `"log1p_count"` | scalar | Predicted `log(1 + total fragments)` in ±500 bp |
-| `"G"` | 1 bp | Effective tethered generator field `O * G_local` |
-| `"P_motif"` | 1 bp | De novo TF motif protection |
-| `"P_nuc"` | 1 bp | Nucleosome protection (`nuc=True` checkpoints) |
+| `"G"` | 1 bp | Effective tethered generator field `O * G_local` (`O * G_eff` on multiscale) |
+| `"P_motif"` | 1 bp | Openness-gated TF motif protection |
+| `"P_nuc"` | 1 bp | Nucleosome protection (`nuc=True` checkpoints; `0` otherwise) |
+| `"h_nuc"` | 1 bp | Unbounded nucleosome steric hazard (`nuc=True`; `0` otherwise) |
 | `"P"` | 1 bp | Total protection (`1 - (1 - P_motif)(1 - P_nuc)`) |
+| `"u_P"` | 1 bp | Intrinsic pre-footprint DNA steric protection (**DNA-only fast path**) |
+| `"h_P"` | 1 bp | Openness-gated spread motif steric hazard |
 | `"O"` | 1 bp | Smooth chromatin openness |
 | `"A"` | 1 bp | Local MNase cleavage activity |
 | `"E"` | 1 bp | Exposure `1 - P` |
 | `"lam_int"` | 1 bp | Effective cut intensity `A * E * beta_mid` |
-| `"log_beta_L"`, `"log_beta_R"` | 1 bp | Centered MNase bias (native `ema`/`none` checkpoints; see `bias_center` for legacy checkpoints) |
+| `"log_beta_L"`, `"log_beta_R"` | 1 bp | Centered MNase bias (**DNA-only fast path**; native `ema`/`none` checkpoints, or `bias_center` on legacy) |
 | `"prob_left"`, `"prob_right"` | 1 bp | Marginal 1D fragment-end probabilities from 2D V-plot |
 | `"log_phys_rate"` | scalar | Log total 2D physics rate |
-| `"G_local"` | 1 bp | Direct DNA generator affinity (no backbone) |
-| `"occ_dna:<k>"` | 1 bp | Binding probability of motif-bank filter `k` (`0..K-1`) |
-| `"occ_dna_max"`, `"occ_dna_sum"` | 1 bp | Max / sum occupancy across all `K` motif filters |
-| `"log_beta_L_raw"`, `"log_beta_R_raw"` | 1 bp | Uncentered MNase bias (matches `score_sequences()`) |
+| `"G_local"` | 1 bp | Direct DNA generator affinity (**DNA-only fast path**, no backbone) |
+| `"G_tilde"` | 1 bp | Gauge-invariant generator ratio `G_local * tether_to_bg_scale` (`EqBp/bp`, **DNA-only fast path**) |
+| `"G_pil"`, `"G_18"`, `"G_55"` | 1 bp | `v0.7.0` multiscale pillar / 18-bp / 55-bp local DNA drives (**DNA-only fast path**) |
+| `"G_tether"`, `"G_total"`, `"G_eff"`, `"G_reg_local"` | 1 bp | `v0.7.0` multiscale tethered (`G_pil + G_18`), total, effective, and L1-weighted drives (**DNA-only fast path**) |
+| `"G_pil_tilde"`, `"G_18_tilde"`, `"G_55_tilde"`, `"G_tether_tilde"`, `"G_total_tilde"`, `"G_eff_tilde"` | 1 bp | `v0.7.0` multiscale drives scaled by `tether_to_bg_scale` (`EqBp/bp` for cross-construct comparison, **DNA-only fast path**) |
+| `"p_plus_pil"` | 1 bp | `v0.7.0` plus-strand pillar probability (**DNA-only fast path**, preserved on `+` strand under `rc_average=True`) |
+| `"occ_dna:<k>"` | 1 bp | Binding probability of motif-bank filter `k` (`0..K-1`, `head_mode="bank"`, **DNA-only fast path**) |
+| `"occ_dna_max"`, `"occ_dna_sum"` | 1 bp | Max / sum occupancy across all `K` motif filters (`head_mode="bank"`, **DNA-only fast path**) |
+| `"log_beta_L_raw"`, `"log_beta_R_raw"` | 1 bp | Uncentered MNase bias (**DNA-only fast path**, matches `score_sequences()`) |
+
+> **Fast DNA-only path & `rc_average=True` parity:** Querying only DNA-only heads (e.g. `G_pil`, `G_18`, `G_55`, `G_tether_tilde`, `G_tilde`, `u_P`, `p_plus_pil`, `occ_dna:*`, `log_beta_*`) automatically skips the 9-layer dilated `CherimoyaBackbone` (strictly shift-equivariant 21-bp RF, exact at `stride=1000`). When `rc_average=True` is enabled on `CutHeadV4Runner`, it matches `CutHeadV4.predict_tracks(..., rc_average=True)` verbatim—symmetrizing backbone openness `O` (and `P_nuc`) before nonlinear protection/physics, preserving `+`-strand `p_plus_pil`, and averaging forward + RC `log1p_count`. Run directories (e.g. `.../AR_dLBD_PBGW` or `.../model`) are resolved automatically to their `.best.pt` checkpoint.
 
 > **MNase bias centering on legacy checkpoints (`bias_center`):** Newer `CutHeadV4` checkpoints trained with `bias_center_mode="ema"` or `"none"` already store a fixed centering constant and work out of the box for every head. Older checkpoints saved without `bias_center_mode` default to per-batch mean centering inside `CutHeadV4.predict_tracks()`, which makes `log_beta_L/R`, `lam_int`, `prob_left/right`, and `log_phys_rate` depend on batch composition. With the default `bias_center=None`, all bias-invariant heads (`log1p_count`, `G`, `G_local`, `P_motif`, `P`, `P_nuc`, `O`, `A`, `E`, `occ_dna:*`, `log_beta_*_raw`) work silently, while requesting any of those 6 bias-centered heads on a legacy checkpoint raises `ValueError` rather than guessing an uncalibrated constant. To score those 6 heads on a legacy checkpoint, calibrate the training-mix constant once via `bc = pmnn.calibrate_cuthead_bias_center(ckpt, peaks_npz, negatives_npz, negative_ratio=0.25, jitter=500)` and pass `bias_center=bc` (or pass `bias_center="batch"` to opt into legacy per-batch centering with a `RuntimeWarning`).
 
@@ -170,6 +180,42 @@ df = pm.gextract(vtracks, intervals=locus, iterator=20)
 # Live biophysical peak calling directly with gscreen:
 q99 = float(pm.gquantiles("klf5_G", percentiles=0.99, intervals=locus, iterator=20).iloc[0])
 active_generators = pm.gscreen(f"klf5_G > {q99:g} & klf5_O > 0.3", intervals=locus, iterator=20)
+```
+
+#### Multi-model comparison (e.g. `CutHeadV4 v0.7.0` AR truncation ladder via `gvtrack_create_cuthead_models`)
+
+Load and compare several trained `CutHeadV4` checkpoints (or an entire parent run directory containing `<run>/model/<run>.best.pt` subdirectories) in one atomic call. Use the gauge-invariant `*_tilde` (`EqBp/bp`) heads when comparing amplitudes across independently trained constructs:
+
+```python
+run_root = "/home/labs/barkailab/vovam/runs/AR_truncations_multiscale_v070"
+
+# Inspect discovered runs: {'AR_dLBD_PBGW': '.../AR_dLBD_PBGW.best.pt', ...}
+runs = pmnn.discover_cuthead_runs(run_root)
+
+# Register all constructs (or a subset/renamed dict via names=...) simultaneously
+runners, vtracks = pmnn.gvtrack_create_cuthead_models(
+    run_root,
+    names={
+        "mAR_WT_lig": "wt",
+        "AR_dLBD_PBGW": "dlbd",
+        "NMuMG_mAR_dLBD_dN300": "dn300",
+        "mAR_DBD": "dbd",
+    },
+    heads=("log1p_count", "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde", "O", "P_motif"),
+    rc_average=True,
+    amp_dtype="bf16",
+    device="cuda",
+    batch_size=128,
+)
+
+# Extract all models & heads side-by-side in one pm.gextract call
+all_vts = [vt for cols in vtracks.values() for vt in cols]
+df = pm.gextract(all_vts, intervals=peaks, iterator=peaks).sort_values("intervalID")
+
+# Compare NDR openness coupling (O vs G_55) and variant effects across constructs
+r_dlbd = float(pm.gcor("dlbd_O", "dlbd_G_55_tilde", intervals=peaks, iterator=100)[0])
+r_dbd  = float(pm.gcor("dbd_O",  "dbd_G_55_tilde",  intervals=peaks, iterator=100)[0])
+ism_dbd = pm.gextract_variants("dbd_G_tether_tilde", intervals=summit_iv, variants=snps, iterator=summit_iv)
 ```
 
 ---

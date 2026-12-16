@@ -132,6 +132,7 @@ def run_suite(*, unit_only: bool = False) -> int:
                 t_mm10.test_cuthead_v43_stitched_parity_and_1mb_benchmark,
                 t_mm10.test_cuthead_v43_stitched_chunk_invariance_and_variants,
                 t_mm10.test_cuthead_exact_ema_ar_dlbd,
+                t_mm10.test_cuthead_v070_ar_truncation_ladder,
             ]
 
             for fn in mm10_tests:

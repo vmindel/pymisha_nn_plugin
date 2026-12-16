@@ -63,6 +63,20 @@ KLF5_CHERI_CKPT = (
 )
 AR_DLBD_CKPT = "/home/labs/barkailab/vovam/runs/AR_dLBD/model/AR_dLBD.best.pt"
 AR_DLBD_PEAKS_NPZ = "/home/labs/barkailab/vovam/runs/AR_dLBD/data/AR_dLBD_peaks.npz"
+AR_LADDER_ROOT = "/home/labs/barkailab/vovam/runs/AR_truncations_multiscale_v070"
+AR_OLD_ROOT = "/home/labs/barkailab/vovam/runs/AR_truncations"
+AR_LADDER_ORDER = [
+    "mAR_WT_lig",
+    "AR_dLBD_PBGW",
+    "NMuMG_AR_dLBD_dN100",
+    "NMuMG_AR_dLBD_dN150",
+    "NMuMG_AR_dLBD_dN200",
+    "NMuMG_mAR_dLBD_dN300",
+    "NMuMG_mAR_dLBD_dN350",
+    "NmuMG_mAR_dLBD_dN400",
+    "NmuMG_mAR_dLBD_dN450",
+    "mAR_DBD",
+]
 OBS_KLF5_TRACK = "nmumg.chec.klf.bw20bin.repeats.klf5full_1"
 
 
@@ -1069,3 +1083,301 @@ def test_cuthead_exact_ema_ar_dlbd(mm10_session, klf5_test_peaks, device):
         f"\n[AR_dLBD exact+ema+rf11 OK] 12/12 heads exact parity (1 pass), 0.0 batch dep, "
         f"rf=11 grid exact, stride=500 r: {corr_str}"
     )
+
+
+def _load_narrowpeak_test_loci(bed_path: str, n: int = 128) -> pd.DataFrame:
+    """Load *n* evenly strided 300-bp held-out chr1/chr3/chr6 peaks from a narrowPeak BED."""
+    df = pd.read_csv(bed_path, sep="\t", header=None)
+    chroms = df[0].astype(str).to_numpy()
+    starts = df[1].to_numpy(dtype=np.int64)
+    ends = df[2].to_numpy(dtype=np.int64)
+    if df.shape[1] >= 10:
+        rel_peak = pd.to_numeric(df[9], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
+        mids = np.where(rel_peak >= 0, starts + rel_peak, (starts + ends) // 2)
+    else:
+        mids = (starts + ends) // 2
+    sizes = pm.gintervals_all().set_index("chrom")["end"].to_dict()
+    clens = np.array([sizes.get(c, 0) for c in chroms], dtype=np.int64)
+    keep = np.isin(chroms, ["chr1", "chr3", "chr6"]) & (mids >= 2000) & (mids + 2000 <= clens)
+    chroms = chroms[keep]
+    mids = mids[keep]
+    step = max(1, len(mids) // n)
+    idx = np.arange(0, len(mids), step)[:n]
+    return pd.DataFrame({
+        "chrom": chroms[idx],
+        "start": mids[idx] - 150,
+        "end": mids[idx] + 150,
+    }).reset_index(drop=True)
+
+
+def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device):
+    """End-to-end GPU verification of CutHeadV4 v0.7.0 multiscale models on ~/mm10:
+    1. Exact 30-head parity vs CutHeadV4.predict_tracks(rc_average=False AND True) on AR_dLBD_PBGW.
+    2. Fast backbone-free DNA-only path + stride=1000 grid exactness + 200 kb 1 bp benchmark.
+    3. All 10 AR_truncations_multiscale_v070 checkpoints loaded simultaneously via
+       gvtrack_create_cuthead_models (70 live vtracks in one pm.gextract), biophysical
+       ladder assertions (sharp pillar shift in DBD, O-G_55 NDR coupling loss in DBD),
+       and live single-base ARE ISM via pm.gextract_variants.
+    """
+    from unittest.mock import patch
+
+    if not os.path.isdir(AR_LADDER_ROOT):
+        pytest.skip(f"AR_truncations_multiscale_v070 not found at {AR_LADDER_ROOT}")
+
+    ar_dlbd_dir = os.path.join(AR_LADDER_ROOT, "AR_dLBD_PBGW")
+    dlbd_bed = os.path.join(AR_OLD_ROOT, "AR_dLBD_PBGW/data/AR_dLBD_PBGW.peaks.narrowPeak")
+    dbd_bed = os.path.join(AR_OLD_ROOT, "mAR_DBD/data/mAR_DBD.peaks.narrowPeak")
+    if not (os.path.isdir(ar_dlbd_dir) and os.path.isfile(dlbd_bed) and os.path.isfile(dbd_bed)):
+        pytest.skip("Missing AR_dLBD_PBGW / mAR_DBD run dir or narrowPeak BEDs")
+
+    dlbd_peaks = _load_narrowpeak_test_loci(dlbd_bed, n=128)
+    dbd_peaks = _load_narrowpeak_test_loci(dbd_bed, n=128)
+
+    # 1. Exact 30-head parity (rc_average=False AND rc_average=True) on AR_dLBD_PBGW (loaded via run dir)
+    all_v070_heads = (
+        "log1p_count", "G", "G_local", "G_tilde",
+        "G_pil", "G_18", "G_55", "G_tether", "G_total", "G_eff", "G_reg_local",
+        "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde", "G_total_tilde",
+        "p_plus_pil", "O", "P", "P_motif", "u_P", "h_P",
+        "E", "A", "lam_int", "log_beta_L", "log_beta_R", "prob_left", "prob_right", "log_phys_rate",
+    )
+    tilde_map = {
+        "G_tilde": "G_local",
+        "G_pil_tilde": "G_pil",
+        "G_18_tilde": "G_18",
+        "G_55_tilde": "G_55",
+        "G_tether_tilde": "G_tether",
+        "G_total_tilde": "G_total",
+    }
+
+    pm.gvtrack_clear()
+    _clear_cache()
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        r_ms, v_ms = pmnn.gvtrack_create_cuthead(
+            "ar_ms", ar_dlbd_dir, heads=all_v070_heads, device=device, batch_size=128,
+        )
+    assert not any(issubclass(w.category, (RuntimeWarning, UserWarning)) for w in rec)
+    assert r_ms.model.head_mode == "multiscale"
+    assert r_ms.model.count_head_mode == "biophysical_v2"
+    assert r_ms.model.right_end_mode == "exact_joint"
+    assert r_ms.model.mnase_bias.center_mode == "ema"
+    assert r_ms.tether_to_bg_scale > 50.0
+
+    mids = (dlbd_peaks["start"].to_numpy() + dlbd_peaks["end"].to_numpy()) // 2
+    ohe = pmnn.extract_seq_windows_onehot(pm, dlbd_peaks["chrom"].to_numpy(), mids - 1057, 2114)
+
+    for rc_flag in (False, True):
+        pm.gvtrack_clear()
+        _clear_cache()
+        runner_c, vts_c = pmnn.gvtrack_create_cuthead(
+            "ar_c", r_ms.model, heads=all_v070_heads, device=device,
+            batch_size=128, rc_average=rc_flag,
+        )
+        _ = pm.gextract(vts_c[:1], intervals=dlbd_peaks.iloc[:1], iterator=dlbd_peaks.iloc[:1], progress=False)
+        _clear_cache()
+        runner_c.reset_stats()
+
+        df_c = pm.gextract(
+            vts_c, intervals=dlbd_peaks, iterator=dlbd_peaks,
+            colnames=list(all_v070_heads), progress=False,
+        ).sort_values("intervalID").reset_index(drop=True)
+        assert len(df_c) == len(dlbd_peaks)
+        assert runner_c.n_forward_passes == (2 if rc_flag else 1)
+
+        ref = r_ms.model.predict_tracks(ohe, c=0, rc_average=rc_flag)
+        for h in all_v070_heads:
+            got = df_c[h].to_numpy()
+            if h in ("log1p_count", "log_phys_rate"):
+                exp = ref[h]
+            elif h == "prob_left":
+                exp = ref["prob_1d"][:, 0, 350:650].mean(axis=1)
+            elif h == "prob_right":
+                exp = ref["prob_1d"][:, 1, 350:650].mean(axis=1)
+            elif h in tilde_map:
+                exp = ref[tilde_map[h]][:, 350:650].mean(axis=1) * runner_c.tether_to_bg_scale
+            else:
+                exp = ref[h][:, 350:650].mean(axis=1)
+            np.testing.assert_allclose(got, exp, rtol=1e-5, atol=1e-5, err_msg=f"rc={rc_flag} head={h}")
+
+    print(
+        f"\n[CutHeadV4 v0.7.0 PARITY OK] AR_dLBD_PBGW: 30/30 heads exact (<1e-5) for BOTH "
+        f"rc_average=False (1 pass) and rc_average=True (O_sym parity), scale={r_ms.tether_to_bg_scale:.1f}"
+    )
+
+    # 2. Fast backbone-free DNA-only path + stride=1000 exactness + 200 kb @ 1 bp throughput
+    dna_heads = ("G_pil", "G_18", "G_55", "G_tether", "G_eff", "G_tether_tilde", "u_P", "p_plus_pil")
+    chr3_p = dlbd_peaks[dlbd_peaks["chrom"] == "chr3"]
+    mid0 = int((chr3_p["start"].iloc[0] + chr3_p["end"].iloc[0]) // 2)
+    s0 = (mid0 - 5000) // 20 * 20
+    scope_10k = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 10_000]})
+    bins_10k = _make_bins_df("chr3", s0, s0 + 10_000, 20)
+
+    pm.gvtrack_clear()
+    _clear_cache()
+    r_dw, v_dw = pmnn.gvtrack_create_cuthead(
+        "dw", r_ms.model, heads=dna_heads, device=device, batch_size=256, rc_average=True,
+    )
+    r_dg, v_dg = pmnn.gvtrack_create_cuthead(
+        "dg", r_ms.model, heads=dna_heads, device=device, batch_size=256, rc_average=True, stride=1000,
+    )
+    with patch.object(r_ms.model.backbone, "forward", side_effect=AssertionError("backbone must not run for DNA-only heads")):
+        df_dw = pm.gextract(v_dw, intervals=bins_10k, iterator=bins_10k, colnames=list(dna_heads), progress=False)
+        df_dw = df_dw.sort_values("intervalID").reset_index(drop=True)
+        df_dg = pm.gextract(v_dg, intervals=scope_10k, iterator=20, colnames=list(dna_heads), progress=False)
+    mad_tol = 2e-3 if (device == "cuda" and getattr(torch.backends.cudnn, "allow_tf32", False)) else 1e-4
+    for h in dna_heads:
+        a = df_dw[h].to_numpy()
+        b = df_dg[h].to_numpy()
+        corr = float(np.corrcoef(a, b)[0, 1]) if np.std(a) > 1e-12 else 1.0
+        mad = float(np.max(np.abs(a - b)))
+        assert corr > 0.99999, f"DNA-only head {h} grid corr={corr}"
+        assert mad < mad_tol, f"DNA-only head {h} grid mad={mad}"
+
+    # 200 kb @ 1 bp DNA-only multiscale throughput (bf16, stride=1000)
+    scope_200k = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 200_000]})
+    pm.gvtrack_clear()
+    _clear_cache()
+    r_d200, v_d200 = pmnn.gvtrack_create_cuthead(
+        "d200", r_ms.model, heads=dna_heads, device=device, amp_dtype="bf16",
+        batch_size=256, rc_average=True, stride=1000,
+    )
+    _ = pm.gextract(v_d200[:1], intervals=scope_10k.assign(end=s0 + 20), iterator=20, progress=False)
+    _clear_cache()
+    r_d200.reset_stats()
+    with patch.object(r_ms.model.backbone, "forward", side_effect=AssertionError("backbone must not run")):
+        if device == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        df_200k = pm.gextract(v_d200, intervals=scope_200k, iterator=1, colnames=list(dna_heads), progress=False)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        dt_200k = time.perf_counter() - t0
+    assert len(df_200k) == 200_000
+    print(
+        f"[DNA-ONLY MULTISCALE FAST PATH OK] 0 backbone calls, 8 heads grid r>0.99999 | "
+        f"200 kb @ 1 bp (bf16, rc=True) in {dt_200k:.3f} s ({200_000 / dt_200k:,.0f} bp/s)"
+    )
+
+    # 3. Load ALL 10 AR_truncations_multiscale_v070 models simultaneously via gvtrack_create_cuthead_models
+    discovered = pmnn.discover_cuthead_runs(AR_LADDER_ROOT)
+    assert len(discovered) == 10, f"Expected 10 AR ladder runs, got {sorted(discovered)}"
+    assert set(discovered.keys()) == set(AR_LADDER_ORDER)
+
+    pm.gvtrack_clear()
+    _clear_cache()
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    ladder_heads = ("log1p_count", "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde", "O", "P_motif")
+    runners, vts = pmnn.gvtrack_create_cuthead_models(
+        AR_LADDER_ROOT,
+        names=AR_LADDER_ORDER,
+        heads=ladder_heads,
+        rc_average=True,
+        amp_dtype="bf16",
+        device=device,
+        batch_size=128,
+    )
+    assert list(runners.keys()) == AR_LADDER_ORDER
+    flat_vts = [vt for name in AR_LADDER_ORDER for vt in vts[name]]
+    assert len(flat_vts) == 10 * len(ladder_heads)
+
+    # Warm once, clear cache, then time 70 live neural virtual tracks in one pm.gextract
+    _ = pm.gextract(flat_vts, intervals=dbd_peaks.iloc[:2], iterator=dbd_peaks.iloc[:2], progress=False)
+    _clear_cache()
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    df_lad = pm.gextract(flat_vts, intervals=dbd_peaks, iterator=dbd_peaks, progress=False)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    dt_lad = time.perf_counter() - t0
+    df_lad = df_lad.sort_values("intervalID").reset_index(drop=True)
+    assert len(df_lad) == len(dbd_peaks)
+    assert np.all(np.isfinite(df_lad[flat_vts].to_numpy()))
+
+    vram_mb = (torch.cuda.max_memory_allocated() / (1024 ** 2)) if device == "cuda" else 0.0
+    print(
+        f"\n[10-MODEL AR LADDER: 70 LIVE VTRACKS IN 1 gextract] "
+        f"{len(dbd_peaks)} held-out DBD peaks in {dt_lad:.3f} s (peak VRAM={vram_mb:.0f} MB)"
+    )
+    print(
+        f"  {'Construct':<22s} {'scale':>6s} {'cnt':>6s} {'Gpil~':>7s} {'G18~':>7s} {'G55~':>7s} "
+        f"{'f_tet':>6s} {'f_pil':>6s} {'O':>6s} {'P_mot':>6s}"
+    )
+    f_tet_by_stage: dict[str, float] = {}
+    g55_by_stage: dict[str, float] = {}
+    for name in AR_LADDER_ORDER:
+        gp = float(df_lad[f"{name}_G_pil_tilde"].mean())
+        g18 = float(df_lad[f"{name}_G_18_tilde"].mean())
+        g55 = float(df_lad[f"{name}_G_55_tilde"].mean())
+        gt = float(df_lad[f"{name}_G_tether_tilde"].mean())
+        ft = gt / max(gt + g55, 1e-8)
+        fpil = gp / max(gt, 1e-8)
+        f_tet_by_stage[name] = ft
+        g55_by_stage[name] = g55
+        cnt = float(df_lad[f"{name}_log1p_count"].mean())
+        o_m = float(df_lad[f"{name}_O"].mean())
+        pm_m = float(df_lad[f"{name}_P_motif"].mean())
+        print(
+            f"  {name:<22s} {runners[name].tether_to_bg_scale:6.1f} {cnt:6.2f} "
+            f"{gp:7.2f} {g18:7.2f} {g55:7.2f} {ft:6.3f} {fpil:6.3f} {o_m:6.3f} {pm_m:6.3f}"
+        )
+
+    # Biophysical check 1: losing the AR NTD collapses broad NDR drive (G_55_tilde) and drives f_tether -> ~1 in mAR_DBD
+    assert f_tet_by_stage["mAR_DBD"] > 0.90, f"Expected mAR_DBD f_tether > 0.90, got {f_tet_by_stage['mAR_DBD']:.3f}"
+    for ntd_name in (
+        "mAR_WT_lig", "AR_dLBD_PBGW", "NMuMG_AR_dLBD_dN100", "NMuMG_AR_dLBD_dN150",
+        "NMuMG_AR_dLBD_dN200", "NMuMG_mAR_dLBD_dN300", "NMuMG_mAR_dLBD_dN350",
+    ):
+        assert f_tet_by_stage["mAR_DBD"] > f_tet_by_stage[ntd_name] + 0.35, (
+            f"Expected mAR_DBD f_tether ({f_tet_by_stage['mAR_DBD']:.3f}) >> "
+            f"{ntd_name} ({f_tet_by_stage[ntd_name]:.3f})"
+        )
+        assert g55_by_stage[ntd_name] > 20.0 * max(g55_by_stage["mAR_DBD"], 1e-6), (
+            f"Expected G_55_tilde collapse in mAR_DBD ({g55_by_stage['mAR_DBD']:.3f}) vs "
+            f"{ntd_name} ({g55_by_stage[ntd_name]:.3f})"
+        )
+
+    # Biophysical check 2: live pm.gcor(O, G_55_tilde) across 1-kb peak+flank 100-bp bins collapses in mAR_DBD
+    s1k = ((dlbd_peaks["start"] + dlbd_peaks["end"]) // 2 - 500) // 100 * 100
+    dlbd_1kb = pd.DataFrame({"chrom": dlbd_peaks["chrom"], "start": s1k, "end": s1k + 1000})
+    r_o_g55_dlbd = float(
+        pm.gcor("AR_dLBD_PBGW_O", "AR_dLBD_PBGW_G_55_tilde", intervals=dlbd_1kb, iterator=100)[0]
+    )
+    r_o_g55_dbd = float(
+        pm.gcor("mAR_DBD_O", "mAR_DBD_G_55_tilde", intervals=dlbd_1kb, iterator=100)[0]
+    )
+    print(f"  Live pm.gcor(O, G_55_tilde @ 1-kb/100bp): AR_dLBD_PBGW={r_o_g55_dlbd:.3f} vs mAR_DBD={r_o_g55_dbd:.3f}")
+    assert r_o_g55_dlbd > 0.25 and r_o_g55_dlbd > r_o_g55_dbd + 0.15, (
+        f"Expected strong O-G_55 coupling in AR_dLBD_PBGW ({r_o_g55_dlbd:.3f}) vs mAR_DBD ({r_o_g55_dbd:.3f})"
+    )
+
+    # Biophysical check 3: live single-base ARE ISM across constructs at strongest mAR_DBD G_tether_tilde peak
+    top_row = df_lad.loc[df_lad["mAR_DBD_G_tether_tilde"].idxmax()]
+    top_iv = pd.DataFrame({
+        "chrom": [top_row["chrom"]],
+        "start": [int(top_row["start"])],
+        "end": [int(top_row["end"])],
+    })
+    prof = pm.gextract("mAR_DBD_G_tether_tilde", intervals=top_iv, iterator=1, colnames=["gt"], progress=False)
+    summit = int(prof.loc[prof["gt"].idxmax(), "start"])
+    summit_iv = pd.DataFrame({"chrom": [top_row["chrom"]], "start": [summit], "end": [summit + 1]})
+    variants = _build_ism_variants(str(top_row["chrom"]), summit - 8, summit + 9)
+
+    ism_dbd = pm.gextract_variants(
+        "mAR_DBD_G_tether_tilde", intervals=summit_iv, variants=variants, iterator=summit_iv
+    )
+    ism_wt = pm.gextract_variants(
+        "mAR_WT_lig_G_tether_tilde", intervals=summit_iv, variants=variants, iterator=summit_iv
+    )
+    assert len(ism_dbd) == 51 and len(ism_wt) == 51
+    ref_dbd = float(ism_dbd["mAR_DBD_G_tether_tilde.ref"].iloc[0])
+    min_d_dbd = float((ism_dbd["mAR_DBD_G_tether_tilde.alt"] - ism_dbd["mAR_DBD_G_tether_tilde.ref"]).min())
+    ref_wt = float(ism_wt["mAR_WT_lig_G_tether_tilde.ref"].iloc[0])
+    min_d_wt = float((ism_wt["mAR_WT_lig_G_tether_tilde.alt"] - ism_wt["mAR_WT_lig_G_tether_tilde.ref"]).min())
+    print(
+        f"  [AR ISM @ {top_row['chrom']}:{summit}] mAR_DBD ref={ref_dbd:.1f} min_delta={min_d_dbd:.1f} | "
+        f"mAR_WT_lig ref={ref_wt:.1f} min_delta={min_d_wt:.1f}"
+    )
+    assert min_d_dbd < -0.2 * ref_dbd

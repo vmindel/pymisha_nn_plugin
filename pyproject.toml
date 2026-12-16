@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pymisha-nn"
-version = "0.4.0"
+version = "0.5.0"
 description = "PyTorch CNN model sources and helpers for pymisha virtual tracks"
 requires-python = ">=3.10"
 dependencies = [

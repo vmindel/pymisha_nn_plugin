@@ -839,7 +839,7 @@ def test_cherimoya_multigroup_signal_groups_mapping(device: str):
     np.testing.assert_allclose(cnt_sum, np.expm1(o0["count"]), rtol=1e-5, atol=1e-4)
     # Channel 1 had higher logits (+0.5) than channel 0, so it must carry >50% of the mass
     assert float(o1["profile_prob"][0].sum()) > float(o0["profile_prob"][0].sum())
-    assert pmnn.__version__ == "0.4.0"
+    assert pmnn.__version__ == "0.5.0"
 
 
 def test_gtrack_create_from_model_multihead(device: str):
@@ -1916,3 +1916,453 @@ def test_pymisha_030_namespace_and_gwith_vtracks(device: str):
         df = pm.gextract("scoped_m", intervals=iv, iterator=100, colnames=["v"], progress=False)
         assert len(df) == 10
     assert "scoped_m" not in pm.gvtrack_ls()
+
+
+def test_synthetic_cuthead_v070_multiscale_and_multi_models(device: str):
+    """Verify CutHeadV4 v0.7.0 multiscale/protection/gauge-invariant heads, fast DNA-only
+    path, native predict_tracks(rc_average=True) parity, BaseFields.extras preservation,
+    WideCutHeadV4 geometry, run discovery, and atomic gvtrack_create_cuthead_models."""
+    import dataclasses
+    from unittest.mock import patch
+
+    @dataclasses.dataclass
+    class _MockBaseFields:
+        O: torch.Tensor
+        log_bL: torch.Tensor
+        log_bR: torch.Tensor
+        local_slot: object
+        P_nuc: torch.Tensor | None
+        h_nuc: torch.Tensor | None
+        h_pool: torch.Tensor
+        h_lse: torch.Tensor
+        extras: dict = dataclasses.field(default_factory=dict)
+
+        def _t8(self):
+            return (
+                self.O, self.log_bL, self.log_bR, self.local_slot,
+                self.P_nuc, self.h_nuc, self.h_pool, self.h_lse,
+            )
+
+        def __len__(self):
+            return 8
+
+        def __iter__(self):
+            return iter(self._t8())
+
+        def __getitem__(self, idx):
+            return self._t8()[idx]
+
+    class _MockMSBias(nn.Module):
+        def __init__(self, center_mode: str = "ema") -> None:
+            super().__init__()
+            self.center_mode = center_mode
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def _raw(self, x: torch.Tensor) -> torch.Tensor:
+            return 0.25 * x[:, 0, :] - 0.15 * x[:, 3, :]
+
+        def forward(self, x: torch.Tensor):
+            rL = self._raw(x)
+            rR = self._raw(x.flip((1, 2))).flip((1,))
+            if self.center_mode == "batch":
+                m = 0.5 * (rL.mean() + rR.mean())
+                return rL - m, rR - m
+            return rL - 0.05, rR - 0.05
+
+    class _MockMSPhysics(nn.Module):
+        def __init__(self, scale: float = 1.0) -> None:
+            super().__init__()
+            self.scale = float(scale)
+            self._tether_ratio = 150.0 * self.scale
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def tether_to_bg_tensor(self) -> torch.Tensor:
+            return torch.tensor(self._tether_ratio, device=self.p.device, dtype=torch.float32)
+
+        def marginal_1d_probs(self, logits_2d, log_R_sharp=None, log_w4=None):
+            b = logits_2d.shape[0]
+            pL = torch.full((b, 1000), 0.25 * self.scale, device=logits_2d.device)
+            pR = torch.full((b, 1000), 0.75 * self.scale, device=logits_2d.device)
+            return torch.stack([pL, pR], dim=1)
+
+    class _MockMSLocalHeads(nn.Module):
+        def __init__(self, gain: float = 1.0) -> None:
+            super().__init__()
+            self.gain = float(gain)
+            self.register_buffer("o_ref", torch.tensor(0.5))
+
+        def dna_raw(self, x: torch.Tensor, return_motif_hist: bool = False):
+            gc = x[:, 1, :] + x[:, 2, :]
+            at = x[:, 0, :] + x[:, 3, :]
+            pil = (0.1 + 0.5 * gc) * self.gain
+            medium = (0.2 + 0.3 * at) * self.gain
+            broad = (0.35 + 0.25 * gc) * self.gain
+            tether = pil + medium
+            total = tether + broad
+            eff = tether * (tether / (total + 1e-4))
+            # RC-antisymmetric + strand probability: p(RC).flip == 1 - p
+            p_plus = torch.sigmoid(1.5 * (x[:, 0, :] - x[:, 3, :]))
+            u_p = 0.15 + 0.2 * gc
+            tracks = {
+                "G_pil": pil.unsqueeze(1),
+                "G_18": medium.unsqueeze(1),
+                "G_55": broad.unsqueeze(1),
+                "G_tether": tether.unsqueeze(1),
+                "G_total": total.unsqueeze(1),
+                "G_eff": eff.unsqueeze(1),
+                "p_plus_pil": p_plus.unsqueeze(1),
+            }
+            raw = (eff.unsqueeze(1), u_p, tracks)
+            if return_motif_hist:
+                motif_raw = torch.ones((len(x), 4), device=x.device, dtype=torch.float32)
+                return raw, motif_raw
+            return raw
+
+        def fields(self, raw_local, O: torch.Tensor, c: int = 0):
+            g_all, u_p, _ = raw_local
+            g_loc = g_all[:, c].float()
+            # Nonlinear in O so O_sym before physics differs from averaging P_motif(O_f), P_motif(O_r)
+            p_mot = (1.0 - torch.exp(-1.8 * O.float() * u_p.float())).clamp(max=0.95)
+            h_p = -torch.log1p(-p_mot.clamp(max=1.0 - 1e-5))
+            return g_loc, p_mot, u_p.float(), h_p, None
+
+    class _MockMSCutHead(nn.Module):
+        def __init__(
+            self,
+            *,
+            gain: float = 1.0,
+            scale: float = 1.0,
+            in_window: int = 2114,
+            bias_center_mode: str = "ema",
+            nuc: bool = True,
+        ) -> None:
+            super().__init__()
+            self.n_cond = 1
+            self.cond_names = ["AR"]
+            self.head_mode = "multiscale"
+            self.in_window = int(in_window)
+            self.slice_start = (self.in_window - 2114) // 2
+            self.nuc = bool(nuc)
+            self.count_head_mode = "biophysical_v2"
+            self.bank = None
+            self.K = 0
+            self.scale_params = {"count_track": "G_eff", "mu_min": 6.0, "mu_max": 22.0}
+            self.single_pillar = False
+            self.l1_18_mult = 1.25
+            self.l1_55_mult = 1.50
+            self.mnase_bias = _MockMSBias(center_mode=bias_center_mode)
+            self.local_heads = _MockMSLocalHeads(gain=gain)
+            self.physics_c = nn.ModuleList([_MockMSPhysics(scale=scale)])
+            self.count_heads = nn.ModuleList([nn.Linear(4, 1)])
+            self.backbone_calls = 0
+
+        def local_input(self, x: torch.Tensor) -> torch.Tensor:
+            if self.slice_start > 0 and x.shape[-1] == self.in_window:
+                return x[:, :, self.slice_start : self.slice_start + 2114]
+            return x
+
+        def backbone(self, x: torch.Tensor) -> torch.Tensor:
+            self.backbone_calls += 1
+            b, _, l = x.shape
+            ramp = torch.linspace(0.2, 1.4, l, device=x.device, dtype=torch.float32).view(1, 1, l)
+            # Deliberately non-RC-symmetric feature map
+            return ramp * (0.4 + x[:, :1, :] * 0.8 + x[:, 2:3, :] * 0.3).expand(b, 4, l)
+
+        def trunk(self, x: torch.Tensor):
+            h_wide = self.backbone(x)
+            if self.slice_start > 0:
+                s = self.slice_start
+                return h_wide[:, :, s : s + 2114], x[:, :, s : s + 2114], {}
+            return h_wide, x, {}
+
+        def openness(self, h: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.softplus(h[:, 0, :])
+
+        def nuc_protection(self, h: torch.Tensor):
+            pn = (0.1 + 0.2 * torch.sigmoid(h[:, 0, :])).clamp(max=0.9)
+            hn = -torch.log1p(-pn)
+            return pn, hn
+
+        def base_fields(self, x: torch.Tensor):
+            h, x_loc, _ = self.trunk(x)
+            h_out = h[:, :, 557:1557].float()
+            h_pool = h_out.mean(dim=-1)
+            h_lse = torch.logsumexp(h_out, dim=-1)
+            O = self.openness(h)
+            lbL, lbR = self.mnase_bias(x_loc.float())
+            slot, motif_raw = self.local_heads.dna_raw(x_loc, return_motif_hist=True)
+            pn, hn = self.nuc_protection(h) if self.nuc else (None, None)
+            extras = {"h_rings": h_pool * 0.5, "motif_raw": motif_raw}
+            return _MockBaseFields(O, lbL, lbR, slot, pn, hn, h_pool, h_lse, extras=extras)
+
+        @torch.no_grad()
+        def base_fields_rc_avg(self, x: torch.Tensor):
+            bf_f = self.base_fields(x)
+            h_r, _, _ = self.trunk(x.flip((1, 2)))
+            h_r_out = h_r[:, :, 557:1557].float()
+            h_pool_r = h_r_out.mean(dim=-1)
+            h_lse_r = torch.logsumexp(h_r_out, dim=-1)
+            O_sym = 0.5 * (bf_f.O + self.openness(h_r).flip((-1,)))
+            if self.nuc:
+                pn_r, hn_r = self.nuc_protection(h_r)
+                pn_sym = 0.5 * (bf_f.P_nuc + pn_r.flip((-1,)))
+                hn_sym = 0.5 * (bf_f.h_nuc + hn_r.flip((-1,)))
+            else:
+                pn_sym, hn_sym = None, None
+            bf_out = dataclasses.replace(bf_f, O=O_sym, P_nuc=pn_sym, h_nuc=hn_sym)
+            bf_r_partial = _MockBaseFields(
+                O=O_sym.flip((-1,)),
+                log_bL=bf_f.log_bR.flip((-1,)),
+                log_bR=bf_f.log_bL.flip((-1,)),
+                local_slot=None,
+                P_nuc=pn_sym.flip((-1,)) if pn_sym is not None else None,
+                h_nuc=hn_sym.flip((-1,)) if hn_sym is not None else None,
+                h_pool=h_pool_r,
+                h_lse=h_lse_r,
+                extras={"h_rings": h_pool_r * 0.5, "motif_raw": bf_f.extras["motif_raw"]},
+            )
+            return bf_out, bf_r_partial
+
+        def forward_cond(self, base, c=0, return_tracks=False, compute_count=True):
+            assert isinstance(base, _MockBaseFields), "Expected _MockBaseFields (extras must be preserved)"
+            if compute_count:
+                assert "h_rings" in base.extras and "motif_raw" in base.extras
+            O, lbL, lbR, slot, pn, hn = base.O, base.log_bL, base.log_bR, base.local_slot, base.P_nuc, base.h_nuc
+            sl = slice(557, 1557)
+            g_loc, p_mot, u_p, h_p, _ = self.local_heads.fields(slot, O, c=c)
+            p_tot = (1.0 - (1.0 - p_mot) * (1.0 - pn)) if pn is not None else p_mot
+            G = O * g_loc
+            scales = {k: v[:, c] for k, v in slot[2].items()}
+            scales["G_reg_local"] = (
+                scales["G_pil"] + self.l1_18_mult * scales["G_18"] + self.l1_55_mult * scales["G_55"]
+            )
+            E = (1.0 - p_tot).clamp(min=1e-4)
+            A = 0.05 * O + 2.0 * (O * scales["G_total"]) + 1e-5
+            lam_int = A * E * torch.exp(0.5 * (lbL + lbR))
+            logits_2d = torch.zeros((len(O), 2, 1000), device=O.device)
+            log_phys_rate = torch.log(lam_int[:, sl].sum(dim=-1).clamp(min=1e-6))
+            if compute_count:
+                plc = (
+                    base.extras["h_rings"].mean(dim=-1)
+                    + torch.log1p(G[:, sl].sum(dim=-1))
+                    + 0.1 * log_phys_rate
+                )
+            else:
+                plc = logits_2d.new_zeros(len(O))
+            scale_sl = {k: v[:, sl] for k, v in scales.items()}
+            tracks = {
+                **scale_sl,
+                "G": G[:, sl],
+                "G_local": g_loc[:, sl],
+                "O": O[:, sl],
+                "P": p_tot[:, sl],
+                "P_motif": p_mot[:, sl],
+                "u_P": u_p[:, sl],
+                "h_P": h_p[:, sl],
+                "P_nuc": pn[:, sl] if pn is not None else torch.zeros_like(p_mot[:, sl]),
+                "h_nuc": hn[:, sl] if hn is not None else None,
+                "E": E[:, sl],
+                "A": A[:, sl],
+                "lam_int": lam_int[:, sl],
+                "log_beta_L": lbL[:, sl],
+                "log_beta_R": lbR[:, sl],
+                "log_phys_rate": log_phys_rate,
+                "log_R_sharp": torch.zeros_like(O),
+                "log_w4": torch.zeros((len(O), 2, 1000, 4), device=O.device),
+            }
+            return logits_2d, plc, tracks
+
+        @torch.no_grad()
+        def predict_tracks(self, x_np: np.ndarray, c: int = 0, rc_average: bool = False):
+            dev = next(self.parameters()).device
+            x = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(dev)
+            if rc_average:
+                bf_f, bf_r_part = self.base_fields_rc_avg(x)
+                l2, plc_f, tr = self.forward_cond(bf_f, c=c, return_tracks=True)
+                slot_r = self.local_heads.dna_raw(self.local_input(x.flip((1, 2))))
+                bf_r = dataclasses.replace(bf_r_part, local_slot=slot_r)
+                _, plc_r, _ = self.forward_cond(bf_r, c=c, return_tracks=False)
+                plc = 0.5 * (plc_f + plc_r)
+            else:
+                bf = self.base_fields(x)
+                l2, plc, tr = self.forward_cond(bf, c=c, return_tracks=True)
+            p1 = self.physics_c[c].marginal_1d_probs(l2, log_R_sharp=tr["log_R_sharp"], log_w4=tr["log_w4"])
+            out = {"log1p_count": plc.cpu().numpy(), "prob_1d": p1.cpu().numpy()}
+            for k, v in tr.items():
+                if k not in ("log_R_sharp", "log_w4") and v is not None:
+                    out[k] = v.cpu().numpy()
+            return out
+
+    rng = np.random.default_rng(7)
+    idx_bases = rng.integers(0, 4, size=(2, 2114))
+    x_np = np.eye(4, dtype=np.float32)[idx_bases].transpose(0, 2, 1)
+
+    all_heads = (
+        "log1p_count", "G", "G_local", "G_tilde",
+        "G_pil", "G_18", "G_55", "G_tether", "G_total", "G_eff", "G_reg_local",
+        "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde", "G_total_tilde", "G_eff_tilde",
+        "p_plus_pil", "O", "P", "P_motif", "P_nuc", "h_nuc", "u_P", "h_P",
+        "E", "A", "lam_int", "log_beta_L", "log_beta_R", "prob_left", "prob_right", "log_phys_rate",
+    )
+    tilde_map = {
+        "G_tilde": "G_local",
+        "G_pil_tilde": "G_pil",
+        "G_18_tilde": "G_18",
+        "G_55_tilde": "G_55",
+        "G_tether_tilde": "G_tether",
+        "G_total_tilde": "G_total",
+        "G_eff_tilde": "G_eff",
+    }
+
+    # 1. Exact parity across all 33 heads for BOTH rc_average=False and rc_average=True
+    m = _MockMSCutHead(gain=1.3, scale=1.5, nuc=True).to(device)
+    r = pmnn.CutHeadV4Runner(m, device=device)
+    assert np.isclose(r.tether_to_bg_scale, 225.0)
+    for rc in (False, True):
+        out = r.predict_windows(x_np, all_heads, rc_average=rc)
+        ref = m.predict_tracks(x_np, c=0, rc_average=rc)
+        for h in all_heads:
+            if h == "prob_left":
+                expected = ref["prob_1d"][:, 0, :]
+            elif h == "prob_right":
+                expected = ref["prob_1d"][:, 1, :]
+            elif h in tilde_map:
+                expected = ref[tilde_map[h]] * r.tether_to_bg_scale
+            else:
+                expected = ref[h]
+            np.testing.assert_allclose(out[h], expected, rtol=1e-5, atol=1e-5, err_msg=f"rc={rc} head={h}")
+    # Verify p_plus_pil is NOT flattened to 0.5 under rc_average=True
+    p_rc = r.predict_windows(x_np, ["p_plus_pil"], rc_average=True)["p_plus_pil"]
+    assert float(np.max(np.abs(p_rc - 0.5))) > 0.2
+
+    # 2. Fast backbone-free DNA-only path (0 backbone calls for both rc_average=False and True!)
+    dna_only_heads = (
+        "G_local", "G_tilde", "G_pil", "G_18", "G_55", "G_tether", "G_total", "G_eff",
+        "G_reg_local", "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde",
+        "G_total_tilde", "G_eff_tilde", "u_P", "p_plus_pil",
+        "log_beta_L", "log_beta_R", "log_beta_L_raw", "log_beta_R_raw",
+    )
+    ref_rc0 = m.predict_tracks(x_np, c=0, rc_average=False)
+    m.backbone_calls = 0
+    with patch.object(m, "backbone", side_effect=AssertionError("backbone must not run on DNA-only heads")):
+        for rc in (False, True):
+            r.reset_stats()
+            out_dna = r.predict_windows(x_np, dna_only_heads, rc_average=rc)
+            assert r.n_forward_passes == 1
+            for h in dna_only_heads:
+                if h in ("log_beta_L_raw", "log_beta_R_raw"):
+                    assert np.all(np.isfinite(out_dna[h]))
+                elif h in tilde_map:
+                    np.testing.assert_allclose(
+                        out_dna[h], ref_rc0[tilde_map[h]] * r.tether_to_bg_scale, rtol=1e-5, atol=1e-5
+                    )
+                else:
+                    np.testing.assert_allclose(out_dna[h], ref_rc0[h], rtol=1e-5, atol=1e-5)
+    assert m.backbone_calls == 0
+
+    # 3. nuc=False returns zeros for P_nuc and h_nuc without error
+    m_nonuc = _MockMSCutHead(nuc=False).to(device)
+    r_nonuc = pmnn.CutHeadV4Runner(m_nonuc, device=device)
+    out_nn = r_nonuc.predict_windows(x_np, ["P_nuc", "h_nuc", "A"])
+    np.testing.assert_allclose(out_nn["P_nuc"], 0.0)
+    np.testing.assert_allclose(out_nn["h_nuc"], 0.0)
+
+    # 4. Head validation errors (multiscale-only rejected on non-multiscale; bank-only rejected on multiscale)
+    for bad_h in ("occ_dna:0", "occ_dna_max", "occ_dna_sum"):
+        raised = False
+        try:
+            r.predict_windows(x_np, [bad_h])
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for bank head {bad_h!r} on multiscale model"
+
+    m_plain = _MockMSCutHead(nuc=False).to(device)
+    m_plain.scale_params = {}
+    m_plain.head_mode = "free_scalar"
+    r_plain = pmnn.CutHeadV4Runner(m_plain, device=device)
+    for bad_h in ("G_pil", "G_18", "G_55", "G_tether", "G_pil_tilde", "p_plus_pil"):
+        raised = False
+        try:
+            r_plain.predict_windows(x_np, [bad_h])
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for multiscale head {bad_h!r} on non-multiscale model"
+
+    # 5. Calibrated fixed_bias_mean preserves BaseFields.extras on biophysical_v2 (rc=False and True)
+    m_bat = _MockMSCutHead(bias_center_mode="batch").to(device)
+    r_bat = pmnn.CutHeadV4Runner(m_bat, bias_center=0.05, device=device)
+    for rc in (False, True):
+        out_b = r_bat.predict_windows(x_np, ["log1p_count", "lam_int", "log_beta_L"], rc_average=rc)
+        assert np.all(np.isfinite(out_b["log1p_count"]))
+        assert np.all(np.isfinite(out_b["lam_int"]))
+
+    # 6. WideCutHeadV4 geometry (in_window=2314, slice_start=100) + live pm.gextract
+    m_wide = _MockMSCutHead(in_window=2314, gain=1.0).to(device)
+    r_wide, v_wide = pmnn.gvtrack_create_cuthead("wd", m_wide, heads=("G_pil_tilde", "O", "log1p_count"), device=device)
+    assert r_wide.seq_len == 2314 and r_wide.out_window == 1000 and r_wide._slice_start == 100
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0, chrom0], "start": [5000, 9000], "end": [5200, 9200]})
+    df_wide = pm.gextract(v_wide, intervals=iv, iterator=iv, colnames=["gp", "o", "cnt"], progress=False)
+    assert len(df_wide) == 2 and np.all(np.isfinite(df_wide[["gp", "o", "cnt"]].to_numpy()))
+
+    # 7. discover_cuthead_runs, run-dir resolution, gvtrack_create_cuthead_models, & atomic rollback
+    m_a = _MockMSCutHead(gain=1.0, scale=1.0).to(device)
+    m_b = _MockMSCutHead(gain=2.0, scale=1.5).to(device)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        os.makedirs(os.path.join(tmpdir, "configs"))
+        os.makedirs(os.path.join(tmpdir, "logs"))
+        os.makedirs(os.path.join(tmpdir, "summary"))
+        os.makedirs(os.path.join(tmpdir, "run_A", "model"))
+        os.makedirs(os.path.join(tmpdir, "run_B", "model"))
+        ckpt_a = os.path.join(tmpdir, "run_A", "model", "run_A.best.pt")
+        ckpt_b = os.path.join(tmpdir, "run_B", "model", "run_B.best.pt")
+        open(ckpt_a, "wb").close()
+        open(ckpt_b, "wb").close()
+
+        disc = pmnn.discover_cuthead_runs(tmpdir)
+        assert disc == {"run_A": ckpt_a, "run_B": ckpt_b}
+
+        class _FakeLoader:
+            @staticmethod
+            def load(path: str, device: str = "cpu"):
+                return m_a if path == ckpt_a else m_b
+
+        pm.gvtrack_clear()
+        with patch("pymisha_nn.adapters._import_cuthead_v4", return_value=_FakeLoader):
+            # Passing run_root directory + names rename mapping
+            runners, vts = pmnn.gvtrack_create_cuthead_models(
+                tmpdir,
+                names={"run_A": "modA", "run_B": "modB"},
+                heads=("G_pil_tilde", "log1p_count"),
+                rc_average=True,
+                device=device,
+            )
+        assert list(runners.keys()) == ["modA", "modB"]
+        assert vts == {
+            "modA": ["modA_G_pil_tilde", "modA_log1p_count"],
+            "modB": ["modB_G_pil_tilde", "modB_log1p_count"],
+        }
+        flat_vts = [vt for cols in vts.values() for vt in cols]
+        df_mm = pm.gextract(flat_vts, intervals=iv, iterator=iv, progress=False)
+        assert len(df_mm) == 2
+        # modB has gain=2.0 and scale=1.5 -> G_pil_tilde is 3x modA!
+        np.testing.assert_allclose(
+            df_mm["modB_G_pil_tilde"].to_numpy(),
+            3.0 * df_mm["modA_G_pil_tilde"].to_numpy(),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # Atomic rollback: 2nd model fails (multiscale head on non-multiscale m_plain) -> 1st model cleaned up!
+        pm.gvtrack_clear()
+        raised_rb = False
+        try:
+            pmnn.gvtrack_create_cuthead_models(
+                {"ok1": m_a, "bad2": m_plain},
+                heads=("G_pil", "O"),
+                device=device,
+            )
+        except ValueError:
+            raised_rb = True
+        assert raised_rb
+        assert pm.gvtrack_ls() == [], f"Expected atomic rollback leaving no vtracks, got {pm.gvtrack_ls()}"

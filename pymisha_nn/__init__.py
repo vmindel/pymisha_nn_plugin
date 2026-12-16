@@ -5,8 +5,10 @@ from .adapters import (
     CutHeadV4Runner,
     GenericPyTorchRunner,
     calibrate_cuthead_bias_center,
+    discover_cuthead_runs,
     gvtrack_create_cherimoya,
     gvtrack_create_cuthead,
+    gvtrack_create_cuthead_models,
     gvtrack_create_model,
 )
 from .engine import ModelRunner
@@ -27,8 +29,10 @@ __all__ = [
     "CutHeadV4Runner",
     "CherimoyaRunner",
     "calibrate_cuthead_bias_center",
+    "discover_cuthead_runs",
     "gvtrack_create_model",
     "gvtrack_create_cuthead",
+    "gvtrack_create_cuthead_models",
     "gvtrack_create_cherimoya",
     "gtrack_create_from_model",
     "encode_sequences_to_onehot",
@@ -38,4 +42,4 @@ __all__ = [
     "invalidate_chrom_size_cache",
 ]
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
