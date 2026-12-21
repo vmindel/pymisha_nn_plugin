@@ -7,7 +7,8 @@ Provides:
   (exposing ``log1p_count``, ``G``, ``G_local``, ``G_tilde``, ``P_motif``, ``P``,
   ``P_nuc``, ``h_nuc``, ``u_P``, ``h_P``, ``O``, ``A``, ``E``, ``lam_int``,
   ``log_beta_L``, ``log_beta_R``, ``log_beta_L_raw``, ``log_beta_R_raw``,
-  ``occ_dna:k``, ``prob_left``, ``prob_right``, ``log_phys_rate``, plus v0.7.0
+  ``occ_dna:k``, ``prob_left``, ``prob_right``, ``cuts_1d``, ``cuts_left``,
+  ``cuts_right``, ``log_phys_rate``, plus v0.7.0
   multiscale heads ``G_pil``, ``G_18``, ``G_55``, ``G_tether``, ``G_total``,
   ``G_eff``, ``G_reg_local``, ``p_plus_pil``, and gauge-invariant ``G_*_tilde``),
   with a fast backbone-free path for DNA-only heads, native
@@ -209,12 +210,20 @@ class GenericPyTorchRunner(ModelRunner):
 # CutHeadV4 biophysical 2D ChEC-seq runner
 # ---------------------------------------------------------------------------
 
+_CUTHEAD_EXPECTED_CUT_HEADS = {
+    "cuts_1d",
+    "cuts_left",
+    "cuts_right",
+}
 _CUTHEAD_BIAS_CENTERED_HEADS = {
     "log_beta_L",
     "log_beta_R",
     "lam_int",
     "prob_left",
     "prob_right",
+    "cuts_1d",
+    "cuts_left",
+    "cuts_right",
     "log_phys_rate",
 }
 _CUTHEAD_BANK_ONLY_HEADS = {"occ_dna_max", "occ_dna_sum"}
@@ -258,6 +267,9 @@ _CUTHEAD_1D_HEADS = {
     "log_beta_R_raw",
     "prob_left",
     "prob_right",
+    "cuts_1d",
+    "cuts_left",
+    "cuts_right",
     "occ_dna_max",
     "occ_dna_sum",
 }
@@ -275,6 +287,9 @@ _CUTHEAD_BACKBONE_HEADS = frozenset({
     "lam_int",
     "prob_left",
     "prob_right",
+    "cuts_1d",
+    "cuts_left",
+    "cuts_right",
     "log_phys_rate",
 })
 _CUTHEAD_TILDE_BASE = {
@@ -293,6 +308,8 @@ _CUTHEAD_RC_SWAPS = {
     "log_beta_R_raw": "log_beta_L_raw",
     "prob_left": "prob_right",
     "prob_right": "prob_left",
+    "cuts_left": "cuts_right",
+    "cuts_right": "cuts_left",
 }
 
 
@@ -591,8 +608,9 @@ class CutHeadV4Runner(ModelRunner):
         - ``None`` (default): all bias-invariant heads (``log1p_count``, ``G``,
           ``G_local``, ``P_motif``, ``P``, ``P_nuc``, ``O``, ``A``, ``E``,
           ``occ_dna:*``, ``log_beta_*_raw``) work with zero extra arguments;
-          requesting any of the 6 bias-centered heads (``log_beta_L/R``,
-          ``lam_int``, ``prob_left/right``, ``log_phys_rate``) on a legacy
+          requesting any of the 9 bias-centered heads (``log_beta_L/R``,
+          ``lam_int``, ``prob_left/right``, ``cuts_1d``, ``cuts_left/right``,
+          ``log_phys_rate``) on a legacy
           batch-centered checkpoint raises ``ValueError`` rather than silently
           using batch-dependent or miscalibrated centering.
         - ``float``: freeze that explicit scalar centering constant (compute
@@ -685,8 +703,8 @@ class CutHeadV4Runner(ModelRunner):
                 self._fixed_bias_mean = None
                 warnings.warn(
                     "CutHeadV4Runner: bias_center='batch' enabled on a legacy batch-centered "
-                    "checkpoint; log_beta_L/R, lam_int, prob_left/right, and log_phys_rate "
-                    "will depend on batch composition. Pass bias_center=<float> (from "
+                    "checkpoint; log_beta_L/R, lam_int, prob_left/right, cuts_1d/left/right, "
+                    "and log_phys_rate will depend on batch composition. Pass bias_center=<float> (from "
                     "calibrate_cuthead_bias_center) for deterministic per-locus values.",
                     RuntimeWarning,
                     stacklevel=2,
@@ -708,6 +726,7 @@ class CutHeadV4Runner(ModelRunner):
         phys_sig = inspect.signature(self.model.physics_c[self.cond].marginal_1d_probs)
         self._marginal_takes_log_r_sharp = "log_R_sharp" in phys_sig.parameters
         self._marginal_takes_log_w4 = "log_w4" in phys_sig.parameters
+        self._marginal_takes_log_w4_pre = "log_w4_pre" in phys_sig.parameters
         fc_sig = inspect.signature(self.model.forward_cond)
         self._forward_cond_takes_compute_count = "compute_count" in fc_sig.parameters
 
@@ -811,6 +830,19 @@ class CutHeadV4Runner(ModelRunner):
         out[2] = log_bR
         return tuple(out)
 
+    def _predict_linear_count(self, base: Any) -> torch.Tensor:
+        """Evaluate linear count head in fp32 + optional ``count_extra()`` matching CutHeadV4."""
+        h_pool = base.h_pool if dataclasses.is_dataclass(base) else base[6]
+        extras = getattr(base, "extras", None) or {}
+        with torch.amp.autocast(device_type=h_pool.device.type, enabled=False):
+            pred = self.model.count_heads[self.cond](h_pool.float()).squeeze(-1).float()
+        count_extra = getattr(self.model, "count_extra", None)
+        if callable(count_extra):
+            extra_term = count_extra(self.cond, extras)
+            if torch.is_tensor(extra_term) or extra_term != 0.0:
+                pred = pred + (extra_term.float() if torch.is_tensor(extra_term) else float(extra_term))
+        return pred
+
     def _compute_base_fields(self, x_t: torch.Tensor):
         # Always delegate to the installed model's base_fields() and preserve its full
         # return object (e.g. BaseFields dataclass with extras, or legacy 7/8-tuple),
@@ -911,7 +943,8 @@ class CutHeadV4Runner(ModelRunner):
                         if "G_local" in heads:
                             raw["G_local"] = g_loc
                         if "u_P" in heads:
-                            raw["u_P"] = u_p_dna[:, sl].float()
+                            u_p_c = u_p_dna[:, self.cond, sl] if u_p_dna.ndim == 3 else u_p_dna[:, sl]
+                            raw["u_P"] = u_p_c.float()
                         scales = self._extract_scale_dict_tracks(raw_local, sl)
                         drives.update(scales)
                         for k, v in scales.items():
@@ -938,12 +971,16 @@ class CutHeadV4Runner(ModelRunner):
         self, x_t: torch.Tensor, base: Any, heads: Sequence[str]
     ) -> dict[str, torch.Tensor]:
         """Evaluate *heads* from an already-computed ``base_fields`` container (inside inference_mode)."""
-        need_biophys_count = ("log1p_count" in heads) and (self._count_head_mode != "linear")
-        need_physics = need_biophys_count or any(
+        need_expected_cuts = any(h in _CUTHEAD_EXPECTED_CUT_HEADS for h in heads)
+        need_count = ("log1p_count" in heads) or need_expected_cuts
+        need_biophys_count = need_count and (self._count_head_mode != "linear")
+        need_physics = need_biophys_count or need_expected_cuts or any(
             h in {"E", "A", "lam_int", "prob_left", "prob_right", "log_phys_rate"}
             for h in heads
         )
-        need_prob_marginals = any(h in {"prob_left", "prob_right"} for h in heads)
+        need_prob_marginals = need_expected_cuts or any(
+            h in {"prob_left", "prob_right"} for h in heads
+        )
         need_raw_bias = any(h in {"log_beta_L_raw", "log_beta_R_raw"} for h in heads)
 
         sl = slice(557, 1557)  # TRIM : TRIM + OUT_WINDOW
@@ -962,7 +999,18 @@ class CutHeadV4Runner(ModelRunner):
             raise RuntimeError(
                 f"Unsupported CutHeadV4.base_fields() return length {len(base)} (expected >= 7)"
             )
-        O, log_bL, log_bR, local_slot, P_nuc, h_nuc, h_pool = base[:7]
+        O_raw, log_bL, log_bR, local_slot, P_nuc_raw, h_nuc_raw, h_pool = base[:7]
+        O = O_raw[:, self.cond] if O_raw.ndim == 3 else O_raw
+        P_nuc = (
+            (P_nuc_raw[:, self.cond] if P_nuc_raw.ndim == 3 else P_nuc_raw)
+            if P_nuc_raw is not None
+            else None
+        )
+        h_nuc = (
+            (h_nuc_raw[:, self.cond] if h_nuc_raw.ndim == 3 else h_nuc_raw)
+            if h_nuc_raw is not None
+            else None
+        )
 
         if "O" in heads:
             raw["O"] = O[:, sl].float()
@@ -984,7 +1032,7 @@ class CutHeadV4Runner(ModelRunner):
         if need_physics:
             fc_kw: dict[str, Any] = {"c": self.cond, "return_tracks": True}
             if self._forward_cond_takes_compute_count:
-                fc_kw["compute_count"] = "log1p_count" in heads
+                fc_kw["compute_count"] = need_count
             logits_2d, plc, tr = self.model.forward_cond(base, **fc_kw)
             if "log1p_count" in heads:
                 raw["log1p_count"] = plc.float()
@@ -1036,14 +1084,26 @@ class CutHeadV4Runner(ModelRunner):
                     mkw["log_R_sharp"] = tr.get("log_R_sharp")
                 if self._marginal_takes_log_w4:
                     mkw["log_w4"] = tr.get("log_w4")
+                if self._marginal_takes_log_w4_pre:
+                    mkw["log_w4_pre"] = tr.get("log_w4_pre")
                 marg = phys.marginal_1d_probs(logits_2d, **mkw)
+                p_left = marg[:, 0, :].float()
+                p_right = marg[:, 1, :].float()
                 if "prob_left" in heads:
-                    raw["prob_left"] = marg[:, 0, :].float()
+                    raw["prob_left"] = p_left
                 if "prob_right" in heads:
-                    raw["prob_right"] = marg[:, 1, :].float()
+                    raw["prob_right"] = p_right
+                if need_expected_cuts:
+                    cnt = torch.expm1(plc.float()).clamp(min=0.0).unsqueeze(-1)
+                    if "cuts_left" in heads:
+                        raw["cuts_left"] = cnt * p_left
+                    if "cuts_right" in heads:
+                        raw["cuts_right"] = cnt * p_right
+                    if "cuts_1d" in heads:
+                        raw["cuts_1d"] = cnt * (p_left + p_right)
         else:
             if "log1p_count" in heads:
-                raw["log1p_count"] = self.model.count_heads[self.cond](h_pool).squeeze(-1).float()
+                raw["log1p_count"] = self._predict_linear_count(base)
             if "P_nuc" in heads:
                 raw["P_nuc"] = (
                     P_nuc[:, sl] if P_nuc is not None else torch.zeros_like(O[:, sl])
@@ -1104,6 +1164,8 @@ class CutHeadV4Runner(ModelRunner):
         self, x_t: torch.Tensor, heads: Sequence[str]
     ) -> dict[str, torch.Tensor]:
         """Exact CutHeadV4.predict_tracks(..., rc_average=True): symmetrize backbone O/P_nuc before physics."""
+        need_expected_cuts = any(h in _CUTHEAD_EXPECTED_CUT_HEADS for h in heads)
+        need_count = ("log1p_count" in heads) or need_expected_cuts
         with torch.inference_mode(), self._autocast_ctx():
             base_f, base_r_partial = self.model.base_fields_rc_avg(x_t)
             if self._fixed_bias_mean is not None:
@@ -1112,11 +1174,23 @@ class CutHeadV4Runner(ModelRunner):
                 base_r_partial = self._replace_base_bias(
                     base_r_partial, lbR.flip(dims=(-1,)), lbL.flip(dims=(-1,))
                 )
-            res = self._forward_from_base(x_t, base_f, heads)
-            if "log1p_count" in heads:
+            if need_expected_cuts:
+                # Defer cuts_1d/cuts_left/cuts_right until after RC-averaging log1p_count
+                # so they match CutHeadV4.predict_2d_vplot(..., rc_average=True) exactly.
+                base_heads = list(
+                    dict.fromkeys(
+                        [h for h in heads if h not in _CUTHEAD_EXPECTED_CUT_HEADS]
+                        + ["log1p_count"]
+                        + (["prob_left"] if ("cuts_left" in heads or "cuts_1d" in heads) else [])
+                        + (["prob_right"] if ("cuts_right" in heads or "cuts_1d" in heads) else [])
+                    )
+                )
+            else:
+                base_heads = list(heads)
+            res = self._forward_from_base(x_t, base_f, base_heads)
+            if need_count:
                 if self._count_head_mode == "linear":
-                    h_pool_r = base_r_partial.h_pool if dataclasses.is_dataclass(base_r_partial) else base_r_partial[6]
-                    plc_r = self.model.count_heads[self.cond](h_pool_r).squeeze(-1).float()
+                    plc_r = self._predict_linear_count(base_r_partial)
                 else:
                     x_rc_loc = self._local_dna(x_t.flip(dims=(1, 2)))
                     if self._has_bank:
@@ -1130,8 +1204,17 @@ class CutHeadV4Runner(ModelRunner):
                         tmp[3] = slot_r
                         base_r = tuple(tmp)
                     _, plc_r, _ = self.model.forward_cond(base_r, c=self.cond, return_tracks=False)
-                res["log1p_count"] = 0.5 * (res["log1p_count"] + plc_r.detach().float())
-        return res
+                plc_avg = 0.5 * (res["log1p_count"] + plc_r.detach().float())
+                res["log1p_count"] = plc_avg
+                if need_expected_cuts:
+                    cnt = torch.expm1(plc_avg).clamp(min=0.0).unsqueeze(-1)
+                    if "cuts_left" in heads:
+                        res["cuts_left"] = cnt * res["prob_left"]
+                    if "cuts_right" in heads:
+                        res["cuts_right"] = cnt * res["prob_right"]
+                    if "cuts_1d" in heads:
+                        res["cuts_1d"] = cnt * (res["prob_left"] + res["prob_right"])
+        return {h: res[h] for h in heads}
 
     def predict_windows(
         self,

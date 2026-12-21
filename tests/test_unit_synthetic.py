@@ -2202,7 +2202,8 @@ def test_synthetic_cuthead_v070_multiscale_and_multi_models(device: str):
         "G_pil", "G_18", "G_55", "G_tether", "G_total", "G_eff", "G_reg_local",
         "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde", "G_total_tilde", "G_eff_tilde",
         "p_plus_pil", "O", "P", "P_motif", "P_nuc", "h_nuc", "u_P", "h_P",
-        "E", "A", "lam_int", "log_beta_L", "log_beta_R", "prob_left", "prob_right", "log_phys_rate",
+        "E", "A", "lam_int", "log_beta_L", "log_beta_R", "prob_left", "prob_right",
+        "cuts_1d", "cuts_left", "cuts_right", "log_phys_rate",
     )
     tilde_map = {
         "G_tilde": "G_local",
@@ -2226,11 +2227,29 @@ def test_synthetic_cuthead_v070_multiscale_and_multi_models(device: str):
                 expected = ref["prob_1d"][:, 0, :]
             elif h == "prob_right":
                 expected = ref["prob_1d"][:, 1, :]
+            elif h == "cuts_left":
+                cnt = np.maximum(np.expm1(ref["log1p_count"]), 0.0)[:, None]
+                expected = cnt * ref["prob_1d"][:, 0, :]
+            elif h == "cuts_right":
+                cnt = np.maximum(np.expm1(ref["log1p_count"]), 0.0)[:, None]
+                expected = cnt * ref["prob_1d"][:, 1, :]
+            elif h == "cuts_1d":
+                cnt = np.maximum(np.expm1(ref["log1p_count"]), 0.0)[:, None]
+                expected = cnt * (ref["prob_1d"][:, 0, :] + ref["prob_1d"][:, 1, :])
             elif h in tilde_map:
                 expected = ref[tilde_map[h]] * r.tether_to_bg_scale
             else:
                 expected = ref[h]
             np.testing.assert_allclose(out[h], expected, rtol=1e-5, atol=1e-5, err_msg=f"rc={rc} head={h}")
+    # Requesting cuts_1d alone (without log1p_count/prob_left/prob_right) matches exact RC-averaged counts
+    for rc in (False, True):
+        solo = r.predict_windows(x_np, ["cuts_1d"], rc_average=rc)
+        assert list(solo.keys()) == ["cuts_1d"]
+        ref = m.predict_tracks(x_np, c=0, rc_average=rc)
+        cnt = np.maximum(np.expm1(ref["log1p_count"]), 0.0)[:, None]
+        np.testing.assert_allclose(
+            solo["cuts_1d"], cnt * (ref["prob_1d"][:, 0, :] + ref["prob_1d"][:, 1, :]), rtol=1e-5, atol=1e-5
+        )
     # Verify p_plus_pil is NOT flattened to 0.5 under rc_average=True
     p_rc = r.predict_windows(x_np, ["p_plus_pil"], rc_average=True)["p_plus_pil"]
     assert float(np.max(np.abs(p_rc - 0.5))) > 0.2
@@ -2290,11 +2309,20 @@ def test_synthetic_cuthead_v070_multiscale_and_multi_models(device: str):
 
     # 5. Calibrated fixed_bias_mean preserves BaseFields.extras on biophysical_v2 (rc=False and True)
     m_bat = _MockMSCutHead(bias_center_mode="batch").to(device)
+    r_bat_uncal = pmnn.CutHeadV4Runner(m_bat, device=device)
+    for bad_bc_h in ("cuts_1d", "cuts_left", "cuts_right"):
+        raised = False
+        try:
+            r_bat_uncal.predict_windows(x_np, [bad_bc_h])
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for uncalibrated legacy batch bias_center on {bad_bc_h!r}"
     r_bat = pmnn.CutHeadV4Runner(m_bat, bias_center=0.05, device=device)
     for rc in (False, True):
-        out_b = r_bat.predict_windows(x_np, ["log1p_count", "lam_int", "log_beta_L"], rc_average=rc)
+        out_b = r_bat.predict_windows(x_np, ["log1p_count", "lam_int", "log_beta_L", "cuts_1d"], rc_average=rc)
         assert np.all(np.isfinite(out_b["log1p_count"]))
         assert np.all(np.isfinite(out_b["lam_int"]))
+        assert np.all(np.isfinite(out_b["cuts_1d"]))
 
     # 6. WideCutHeadV4 geometry (in_window=2314, slice_start=100) + live pm.gextract
     m_wide = _MockMSCutHead(in_window=2314, gain=1.0).to(device)
@@ -2366,3 +2394,55 @@ def test_synthetic_cuthead_v070_multiscale_and_multi_models(device: str):
             raised_rb = True
         assert raised_rb
         assert pm.gvtrack_ls() == [], f"Expected atomic rollback leaving no vtracks, got {pm.gvtrack_ls()}"
+
+    # 8. count_head_mode='linear' + count_extra() fp32 parity for log1p_count and cuts_1d (rc=False/True)
+    #    plus fallback RC path (no base_fields_rc_avg) and gvtrack_create_cuthead sum vs mean
+    class _MockLinearExtraCutHead(_MockMSCutHead):
+        def __init__(self) -> None:
+            super().__init__(gain=1.0, scale=1.0, nuc=True)
+            self.count_head_mode = "linear"
+            with torch.no_grad():
+                self.count_heads[0].weight.fill_(0.25)
+                self.count_heads[0].bias.fill_(0.5)
+
+        def count_extra(self, c: int, extras: dict) -> torch.Tensor:
+            return 0.75 * extras["h_rings"].mean(dim=-1).float()
+
+        def forward_cond(self, base, c=0, return_tracks=False, compute_count=True):
+            l2, _, tr = super().forward_cond(base, c=c, return_tracks=return_tracks, compute_count=False)
+            if compute_count:
+                with torch.amp.autocast(device_type=base.h_pool.device.type, enabled=False):
+                    plc = self.count_heads[c](base.h_pool.float()).squeeze(-1).float() + self.count_extra(c, base.extras)
+            else:
+                plc = l2.new_zeros(len(base.O))
+            return l2, plc, tr
+
+    m_lin = _MockLinearExtraCutHead().to(device)
+    r_lin = pmnn.CutHeadV4Runner(m_lin, device=device, amp_dtype="bf16" if device == "cuda" else None)
+    for rc in (False, True):
+        # Solo log1p_count hits the non-physics linear branch; cuts_1d hits _forward_windows_rc_native
+        out_cnt = r_lin.predict_windows(x_np, ["log1p_count"], rc_average=rc)
+        out_c1d = r_lin.predict_windows(x_np, ["cuts_1d", "cuts_left", "cuts_right"], rc_average=rc)
+        ref_lin = m_lin.predict_tracks(x_np, c=0, rc_average=rc)
+        np.testing.assert_allclose(out_cnt["log1p_count"], ref_lin["log1p_count"], rtol=1e-5, atol=1e-5)
+        cnt_exp = np.maximum(np.expm1(ref_lin["log1p_count"]), 0.0)[:, None]
+        np.testing.assert_allclose(
+            out_c1d["cuts_1d"], cnt_exp * (ref_lin["prob_1d"][:, 0, :] + ref_lin["prob_1d"][:, 1, :]), rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(out_c1d["cuts_left"], cnt_exp * ref_lin["prob_1d"][:, 0, :], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(out_c1d["cuts_right"], cnt_exp * ref_lin["prob_1d"][:, 1, :], rtol=1e-5, atol=1e-5)
+
+    # Fallback RC path (no base_fields_rc_avg): cuts_left <-> cuts_right swap properly
+    m_fb = _MockLinearExtraCutHead().to(device)
+    r_fb = pmnn.CutHeadV4Runner(m_fb, device=device)
+    with patch.object(type(m_fb), "base_fields_rc_avg", new=property(lambda _s: (_ for _ in ()).throw(AttributeError()))):
+        out_fb = r_fb.predict_windows(x_np, ["cuts_1d", "cuts_left", "cuts_right"], rc_average=True)
+        # cuts_left + cuts_right must still equal cuts_1d exactly under fallback RC swapping
+        np.testing.assert_allclose(out_fb["cuts_left"] + out_fb["cuts_right"], out_fb["cuts_1d"], rtol=1e-5, atol=1e-5)
+
+    # gvtrack_create_cuthead reduce="sum" vs reduce="mean" on cuts_1d (200 bp interval => sum == 200 * mean)
+    pm.gvtrack_clear()
+    _, vt_mean = pmnn.gvtrack_create_cuthead("c1d_m", m_lin, heads="cuts_1d", reduce="mean", device=device)
+    _, vt_sum = pmnn.gvtrack_create_cuthead("c1d_s", m_lin, heads="cuts_1d", reduce="sum", device=device)
+    df_sm = pm.gextract(vt_mean + vt_sum, intervals=iv, iterator=iv, colnames=["m", "s"], progress=False)
+    np.testing.assert_allclose(df_sm["s"].to_numpy(), 200.0 * df_sm["m"].to_numpy(), rtol=1e-4, atol=1e-4)
