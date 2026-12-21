@@ -42,6 +42,14 @@ import pymisha as pm
 import pymisha_nn as pmnn
 
 
+def _onehot(seqs, window: int, left_pads=None) -> np.ndarray:
+    """(N, 4, window) float32 one-hot of DNA strings; string i starts left_pads[i] bp into
+    its window and the rest of the window is N (all zeros)."""
+    pads = [0] * len(seqs) if left_pads is None else [int(p) for p in left_pads]
+    padded = [("N" * p + s).ljust(window, "N") for s, p in zip(seqs, pads, strict=True)]
+    return pm.gseq_onehot(padded, dtype=np.float32)
+
+
 class ToySeqCNN(nn.Module):
     """Shift-equivariant 2-layer 1D ConvNet outputting 2 spatial heads + 1 scalar."""
 
@@ -159,7 +167,7 @@ def test_seq_cnn_parity_and_shared_cache(device: str):
     mids = (iv["start"].to_numpy() + iv["end"].to_numpy()) // 2
     win_df = pd.DataFrame({"chrom": iv["chrom"], "start": mids - 50, "end": mids + 50})
     seqs = pm.gseq_extract(win_df)
-    ohe = pmnn.encode_sequences_to_onehot(seqs, 100)
+    ohe = _onehot(seqs, 100)
     with torch.inference_mode():
         ref = model.to(device)(torch.from_numpy(ohe).to(device))
     # 20 bp interval maps to center [40:60] of 100 bp output window
@@ -230,7 +238,7 @@ def test_boundary_zero_padding(device: str):
 
     # Verify exact zero-padded reference at start=0 (mid=5, win=[-45, 55))
     s_edge = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [0], "end": [55]}))[0]
-    ohe_edge = pmnn.encode_sequences_to_onehot([s_edge], 100, left_pads=np.array([45]))
+    ohe_edge = _onehot([s_edge], 100, left_pads=np.array([45]))
     with torch.inference_mode():
         ref0 = float(model.to(device)(torch.from_numpy(ohe_edge).to(device))["scalar"][0].cpu())
     res_ord = res.sort_values("intervalID").reset_index(drop=True)
@@ -252,7 +260,7 @@ def test_rc_average_and_swap_pairs(device: str):
     res = pm.gextract("cnn_rc", intervals=iv, iterator=iv, colnames=["v"], progress=False)
 
     seqs = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [1960], "end": [2060]}))
-    x = torch.from_numpy(pmnn.encode_sequences_to_onehot(seqs, 100)).to(device)
+    x = torch.from_numpy(_onehot(seqs, 100)).to(device)
     with torch.inference_mode():
         y_f = model.to(device)(x)["h0"].cpu().numpy()
         y_r = model.to(device)(x.flip((1, 2)))["h1"].cpu().numpy()[..., ::-1]
@@ -308,7 +316,7 @@ def test_grid_windows_from_chromosome_origin(device: str):
         seq_starts = k_all * stride + 30 - 50  # output span [k*stride, k*stride + 60)
         seqs = pm.gseq_extract(pd.DataFrame({"chrom": chrom0, "start": seq_starts, "end": seq_starts + 100}))
         with torch.inference_mode():
-            out = model(torch.from_numpy(pmnn.encode_sequences_to_onehot(seqs, 100)).to(device))["h0"].cpu().numpy()
+            out = model(torch.from_numpy(_onehot(seqs, 100)).to(device))["h0"].cpu().numpy()
         pos = np.arange(lo, hi)
         vals = np.empty(len(pos))
         for i, p in enumerate(pos):
@@ -429,7 +437,7 @@ def test_knockout_with_edits(device: str):
             if hi > lo:
                 seq = seq[:lo] + "A" * (hi - lo) + seq[hi:]
         lp = np.array([left_pad], dtype=np.int64) if left_pad > 0 else None
-        x = torch.from_numpy(pmnn.encode_sequences_to_onehot([seq], 100, left_pads=lp)).to(device)
+        x = torch.from_numpy(_onehot([seq], 100, left_pads=lp)).to(device)
         with torch.inference_mode():
             return {k: v.cpu() for k, v in model.to(device)(x).items()}
 
@@ -616,7 +624,7 @@ def test_gextract_variants_explicit_table(device: str):
     res_sc = pm.gextract_variants("cnn_var_sc", intervals=iv, variants=variants, iterator=iv)
     assert res_sc is not None and len(res_sc) == 3
 
-    ohe_ref = pmnn.encode_sequences_to_onehot([seq], 100)
+    ohe_ref = _onehot([seq], 100)
     base_map = {"A": 0, "C": 1, "G": 2, "T": 3}
     with torch.inference_mode():
         out_ref = model.to(device)(torch.from_numpy(ohe_ref).to(device))
@@ -658,19 +666,12 @@ def test_gextract_variants_explicit_table(device: str):
 
 
 def test_no_pymisha_patching(device: str):
-    """Registering and querying model vtracks changes no pymisha function or setting;
-    install(pm) is a deprecated no-op."""
-    import warnings as _w
-
+    """Registering and querying model vtracks changes no pymisha function or setting."""
     from pymisha import extract as pm_extract
     from pymisha import variants as pm_variants
 
     before = {n: getattr(pm, n) for n in dir(pm) if callable(getattr(pm, n))}
     prev_mt = pm.CONFIG.get("multitasking", True)
-    with _w.catch_warnings(record=True) as caught:
-        _w.simplefilter("always")
-        assert pmnn.install(pm) is pm
-    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
 
     model = ToySeqCNN()
     runner = pmnn.gvtrack_create_model("np_h0", model, window=100, head="h0", device=device)
@@ -839,7 +840,7 @@ def test_cherimoya_multigroup_signal_groups_mapping(device: str):
     np.testing.assert_allclose(cnt_sum, np.expm1(o0["count"]), rtol=1e-5, atol=1e-4)
     # Channel 1 had higher logits (+0.5) than channel 0, so it must carry >50% of the mass
     assert float(o1["profile_prob"][0].sum()) > float(o0["profile_prob"][0].sum())
-    assert pmnn.__version__ == "0.5.0"
+    assert pmnn.__version__ == "0.6.0"
 
 
 def test_gtrack_create_from_model_multihead(device: str):
@@ -913,56 +914,129 @@ def test_gtrack_create_from_model_multihead(device: str):
         after = pm.gextract("pred.h0", intervals=scope, iterator=20, colnames=["t0"], progress=False)
         np.testing.assert_allclose(after["t0"].to_numpy(), cmp["t0"].to_numpy(), rtol=1e-6, atol=1e-6)
 
-        # Rollback safety: if the 2nd destination gtrack_mv fails mid-swap (staged Parquet/fallback path),
-        # BOTH original pred.h0 and pred.h1 must be restored intact with no leftover temp/backup tracks!
-        from unittest.mock import patch
+        # Sparse materialization path
+        sp_iv = pd.DataFrame({"chrom": [chrom0, chrom0], "start": [10_000, 11_000], "end": [10_040, 11_040]})
+        pmnn.gtrack_create_from_model(
+            {"pred.sp0": "m_h0", "pred.sp1": "m_h1"},
+            description="Sparse CNN tracks",
+            intervals=sp_iv,
+            sparse=True,
+            overwrite=True,
+        )
+        sp_cmp = pm.gextract(
+            ["pred.sp0", "m_h0", "pred.sp1", "m_h1"], intervals=sp_iv, iterator=sp_iv,
+            colnames=["t0", "v0", "t1", "v1"], progress=False,
+        )
+        np.testing.assert_allclose(sp_cmp["t0"].to_numpy(), sp_cmp["v0"].to_numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(sp_cmp["t1"].to_numpy(), sp_cmp["v1"].to_numpy(), rtol=1e-5, atol=1e-5)
 
+        # Rollback safety: if the 2nd destination gtrack_mv fails mid-swap (staged Sparse route),
+        # BOTH original pred.sp0 and pred.sp1 must be restored intact with no leftover temp/backup tracks!
         orig_mv = pm.gtrack_mv
 
         def _failing_second_dest_mv(src: str, dest: str) -> None:
-            if src.startswith("pmnn_tmp_") and dest == "pred.h1":
+            if src.startswith("pmnn_tmp_") and dest == "pred.sp1":
                 raise RuntimeError("simulated disk error on 2nd track swap")
             orig_mv(src, dest)
 
         pm.gtrack_mv = _failing_second_dest_mv
         raised_swap = False
         try:
-            with patch("pymisha_nn.materialize._has_gtrack_writer", return_value=False):
-                pmnn.gtrack_create_from_model(
-                    {"pred.h0": "m_h1", "pred.h1": "m_h0"},  # deliberately swapped heads
-                    description="should roll back cleanly",
-                    intervals=scope,
-                    binsize=20,
-                    overwrite=True,
-                )
+            pmnn.gtrack_create_from_model(
+                {"pred.sp0": "m_h1", "pred.sp1": "m_h0"},  # deliberately swapped heads
+                description="should roll back cleanly",
+                intervals=sp_iv,
+                sparse=True,
+                overwrite=True,
+            )
         except RuntimeError:
             raised_swap = True
         finally:
             pm.gtrack_mv = orig_mv
         assert raised_swap
-        assert pm.gtrack_exists("pred.h0") and pm.gtrack_exists("pred.h1")
-        rb = pm.gextract(["pred.h0", "pred.h1"], intervals=scope, iterator=20, colnames=["t0", "t1"], progress=False)
-        np.testing.assert_allclose(rb["t0"].to_numpy(), cmp["t0"].to_numpy(), rtol=1e-6, atol=1e-6)
-        np.testing.assert_allclose(rb["t1"].to_numpy(), cmp["t1"].to_numpy(), rtol=1e-6, atol=1e-6)
+        assert pm.gtrack_exists("pred.sp0") and pm.gtrack_exists("pred.sp1")
+        rb = pm.gextract(["pred.sp0", "pred.sp1"], intervals=sp_iv, iterator=sp_iv, colnames=["t0", "t1"], progress=False)
+        np.testing.assert_allclose(rb["t0"].to_numpy(), sp_cmp["t0"].to_numpy(), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(rb["t1"].to_numpy(), sp_cmp["t1"].to_numpy(), rtol=1e-6, atol=1e-6)
         assert not any(t.startswith("pmnn_") for t in pm.gtrack_ls())
 
-        # Sparse materialization path
-        sp_iv = pd.DataFrame({"chrom": [chrom0, chrom0], "start": [10_000, 11_000], "end": [10_040, 11_040]})
-        pmnn.gtrack_create_from_model(
-            {"pred.sp": "m_h0"},
-            description="Sparse CNN track",
-            intervals=sp_iv,
-            sparse=True,
-            overwrite=True,
-        )
-        assert pm.gtrack_exists("pred.sp")
-        sp_cmp = pm.gextract(["pred.sp", "m_h0"], intervals=sp_iv, iterator=sp_iv, colnames=["t", "v"], progress=False)
-        np.testing.assert_allclose(sp_cmp["t"].to_numpy(), sp_cmp["v"].to_numpy(), rtol=1e-5, atol=1e-5)
 
+def test_gtrack_create_from_model_routes(device: str):
+    """The native route (pm.gtrack_create_from_model), the Dense route and defval all write
+    the values gextract gives for the virtual tracks."""
+    from unittest.mock import patch
+
+    src_db = pm.gdb_info()["path"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_db = os.path.join(tmpdir, "db_copy")
+        shutil.copytree(src_db, tmp_db)
+        pm.gsetroot(tmp_db)
+        pmnn.invalidate_chrom_size_cache()
+        pm.gvtrack_clear()
+
+        # 20 bp output bins: 100 bp in, the central 60 bp out as 3 bins
+        def binned(x: torch.Tensor) -> dict[str, torch.Tensor]:
+            y = ToySeqCNN().to(x.device)(x)
+            return {h: y[h][:, 20:80].reshape(len(x), 3, 20).mean(dim=2) for h in ("h0", "h1")}
+
+        runner = pmnn.gvtrack_create_model(
+            "rt_h0", binned, window=100, out_window=3, out_bin_size=20, head="h0", device=device
+        )
+        pmnn.gvtrack_create_model("rt_h1", runner, head="h1", reduce="max")
+        genome = pm.gintervals_all()
+        chrom0, size0 = str(genome["chrom"].iloc[0]), int(genome["end"].iloc[0])
+        ends = pd.DataFrame({
+            "chrom": [chrom0, chrom0, chrom0],
+            "start": [0, 100_000, size0 - 400],
+            "end": [400, 100_400, size0],
+        })
+
+        def same(tracks, vtracks, scope):
+            cmp = pm.gextract([*tracks, *vtracks], intervals=scope, iterator=20, progress=False)
+            for t, v in zip(tracks, vtracks, strict=True):
+                np.testing.assert_allclose(cmp[t].to_numpy(), cmp[v].to_numpy(), rtol=1e-5, atol=1e-5, equal_nan=True)
+            return cmp
+
+        # Native: whole genome at the runner's bin size, with the destination names as given
+        with (
+            patch.object(pm, "gtrack_create_from_model", wraps=pm.gtrack_create_from_model) as native,
+            patch.object(pm, "gextract", side_effect=AssertionError("the native route does not gextract")),
+        ):
+            created = pmnn.gtrack_create_from_model(
+                {"nat.first": "rt_h0", "nat.second": "rt_h1"}, binsize=20, attrs={"tag": "native"}
+            )
+        assert native.call_count == 1 and created == ["nat.first", "nat.second"]
+        assert pm.gtrack_attr_get("nat.first", "tag") == "native"
+        assert pm.gtrack_attr_get("nat.first", "pymisha_nn.head") == "h0"
+        assert pm.gtrack_attr_get("nat.second", "pymisha_nn.head") == "h1"
+        cmp = same(["nat.first", "nat.second"], ["rt_h0", "rt_h1"], ends)
+        assert np.isfinite(cmp["nat.first"].to_numpy()).sum() > 30
+
+        # Dense: another bin size, a scope, a shifted virtual track or defval leave the native route
+        with patch.object(pm, "gtrack_create_from_model", side_effect=AssertionError("not native")):
+            pmnn.gtrack_create_from_model("den.b40", "rt_h0", binsize=40, intervals=ends)
+            pmnn.gtrack_create_from_model("den.scope", "rt_h0", binsize=20, intervals=ends)
+            pmnn.gvtrack_create_model("rt_shift", runner, head="h0", sshift=-20, eshift=20)
+            pmnn.gtrack_create_from_model("den.shift", "rt_shift", binsize=20, intervals=ends)
+            pmnn.gtrack_create_from_model(
+                {"den.fill0": "rt_h0", "den.fill1": "rt_h1"}, binsize=20, intervals=ends.iloc[1:2], defval=-1.0
+            )
+        same(["den.scope", "den.shift"], ["rt_h0", "rt_shift"], ends)
+        b40 = pm.gextract(["den.b40", "rt_h0"], intervals=ends, iterator=40, colnames=["t", "v"], progress=False)
+        np.testing.assert_allclose(b40["t"].to_numpy(), b40["v"].to_numpy(), rtol=1e-5, atol=1e-5, equal_nan=True)
+        # a bin outside the scope is NaN without defval and defval with it, on every chromosome
+        outside = pd.DataFrame({
+            "chrom": [chrom0, str(genome["chrom"].iloc[1])], "start": [200_000, 1000], "end": [200_100, 1100],
+        })
+        out_vals = pm.gextract(["den.scope", "den.fill0", "den.fill1"], intervals=outside, iterator=20, progress=False)
+        assert np.isnan(out_vals["den.scope"].to_numpy()).all()
+        np.testing.assert_allclose(out_vals["den.fill0"].to_numpy(), -1.0)
+        np.testing.assert_allclose(out_vals["den.fill1"].to_numpy(), -1.0)
+        same(["den.fill0", "den.fill1"], ["rt_h0", "rt_h1"], ends.iloc[1:2])
 
 
 def test_materialize_safety_rollback_and_cross_db(device: str):
-    """Regressions #2, #11, and row-budgeted dense Parquet sharding + provenance."""
+    """Regressions #2, #11, and the row-budgeted Dense route + provenance."""
     from unittest.mock import patch
 
     src_db = pm.gdb_info()["path"]
@@ -1027,7 +1101,7 @@ def test_materialize_safety_rollback_and_cross_db(device: str):
         np.testing.assert_allclose(chk["b"].to_numpy(), [11.0])
         assert not any(t.startswith("pmnn_") for t in (pm.gtrack_ls() or []))
 
-        # 2. Fallback dense writer failure must also preserve original track intact!
+        # 2. A failure on the Dense route (inside gtrack_writer) must also preserve the original track!
         pmnn.gtrack_create_from_model(
             {"dn_a": "mat_a"},
             intervals=iv,
@@ -1036,11 +1110,7 @@ def test_materialize_safety_rollback_and_cross_db(device: str):
             overwrite=True,
             attrs={"tag": "dense_orig"},
         )
-        with (
-            patch("pymisha_nn.materialize._has_gtrack_writer", return_value=False),
-            patch("pymisha_nn.materialize._has_parquet_streaming", return_value=False),
-            patch.object(pm, "gtrack_create_dense", side_effect=OSError("simulated dense write error")),
-        ):
+        with patch.object(pm, "gextract", side_effect=OSError("simulated dense extract error")):
             raised_dn = False
             try:
                 pmnn.gtrack_create_from_model(
@@ -1086,13 +1156,13 @@ def test_materialize_safety_rollback_and_cross_db(device: str):
         np.testing.assert_allclose(race_val["v"].to_numpy(), [99.0])
         assert not any(t.startswith("pmnn_") for t in (pm.gtrack_ls() or []))
 
-        # 4. Row-budgeted dense Parquet chunking: force many small bin-aligned shards
+        # 4. Row-budgeted Dense route: force many small bin-aligned gextract calls per chromosome
         pmnn.gtrack_create_from_model(
             {"chunked.a": "mat_a", "chunked.b": "mat_b"},
             intervals=scope_10k,
             binsize=20,
             overwrite=True,
-            max_rows_per_shard=80,  # 500 bins × 2 heads -> >12 bin-aligned shards
+            max_rows_per_shard=80,  # 500 bins × 2 heads -> 13 gextract calls of <= 40 bins
         )
         assert pm.gtrack_attr_get("chunked.a", "pymisha_nn.head") == "a"
         assert pm.gtrack_attr_get("chunked.b", "pymisha_nn.head") == "b"
@@ -1752,7 +1822,7 @@ def test_pymisha_030_gpu_verbs_and_gextract_torch(device: str):
 
 
 def test_pymisha_030_gtrack_writer_and_fasta_gsetroot(device: str):
-    """Verify gtrack_writer native dense path (zero Parquet) and FASTA-only gsetroot inference."""
+    """Verify the gtrack_writer Dense route and FASTA-only gsetroot inference."""
     from unittest.mock import patch
 
     if not hasattr(pm, "gtrack_writer"):
@@ -1777,10 +1847,7 @@ def test_pymisha_030_gtrack_writer_and_fasta_gsetroot(device: str):
             "gw_h1", r, window=100, out_window=100, head="h1", reduce="mean", device=device
         )
 
-        with (
-            patch("pymisha_nn.materialize._has_parquet_streaming", return_value=False),
-            patch.object(pm, "gtrack_create_dense", side_effect=AssertionError("should use gtrack_writer")),
-        ):
+        with patch.object(pm, "gtrack_create_dense", side_effect=AssertionError("should use gtrack_writer")):
             pmnn.gtrack_create_from_model(
                 {"gw.a": "gw_h0", "gw.b": "gw_h1"},
                 intervals=scope,

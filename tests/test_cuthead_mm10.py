@@ -99,6 +99,13 @@ class _HeadSpy:
         runner.predict_windows = spy
 
 
+def _onehot_windows(chroms, starts, width: int) -> np.ndarray:
+    """(N, 4, width) float32 one-hot of genome windows, all zeros past a chromosome end."""
+    starts = np.asarray(starts, dtype=np.int64)
+    windows = pd.DataFrame({"chrom": np.asarray(chroms, dtype=object), "start": starts, "end": starts + width})
+    return pm.gseq_onehot(windows, pad=True, dtype=np.float32)
+
+
 def _make_bins_df(chrom: str, start: int, end: int, step: int) -> pd.DataFrame:
     starts = np.arange(start, end, step, dtype=np.int64)
     return pd.DataFrame({"chrom": chrom, "start": starts, "end": np.minimum(starts + step, end)})
@@ -195,8 +202,7 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
 
     # Independent direct call to CutHeadV4.predict_tracks on the exact same windows
     mids = (klf5_test_peaks["start"].to_numpy() + klf5_test_peaks["end"].to_numpy()) // 2
-    ohe = pmnn.extract_seq_windows_onehot(
-        pm, klf5_test_peaks["chrom"].to_numpy(), mids - 1057, 2114
+    ohe = _onehot_windows(klf5_test_peaks["chrom"].to_numpy(), mids - 1057, 2114
     )
     ref = runner.model.predict_tracks(ohe, c=0)
 
@@ -272,8 +278,7 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
     assert r_cal.fixed_bias_mean == bc
 
     # Batch-independence check across peak batch vs bg batch vs single-locus padded query
-    ohe_bg = pmnn.extract_seq_windows_onehot(
-        pm, klf5_test_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114
+    ohe_bg = _onehot_windows(klf5_test_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114
     )
     bheads = ["log_beta_L", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
     o_pk = r_cal.predict_windows(ohe[:128], bheads)
@@ -296,7 +301,7 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
     p_jit = rng.integers(-500, 501, size=102)
     tr_ch = np.concatenate([dp["chroms"][p_idx].astype(str), dn["chroms"][n_idx].astype(str)]).astype(object)
     tr_st = np.concatenate([dp["mids"][p_idx].astype(np.int64) + p_jit, dn["mids"][n_idx].astype(np.int64)]) - 1057
-    x_tr = pmnn.extract_seq_windows_onehot(pm, tr_ch, tr_st, 2114)
+    x_tr = _onehot_windows(tr_ch, tr_st, 2114)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -564,8 +569,7 @@ def test_cuthead_v43_gextract_variants_ism(mm10_session, klf5_test_peaks, device
     worst_idx = int(np.argmin(delta))
     worst = ism.iloc[worst_idx]
     worst_cnt = ism_cnt[(ism_cnt["pos"] == worst["pos"]) & (ism_cnt["alt"] == worst["alt"])].iloc[0]
-    ohe_ref = pmnn.extract_seq_windows_onehot(
-        pm, np.array([top_row["chrom"]], dtype=object), np.array([summit - 1057], dtype=np.int64), 2114
+    ohe_ref = _onehot_windows(np.array([top_row["chrom"]], dtype=object), np.array([summit - 1057], dtype=np.int64), 2114
     )
     base_map = {"A": 0, "C": 1, "G": 2, "T": 3}
     ohe_alt = ohe_ref.copy()
@@ -1023,7 +1027,7 @@ def test_cuthead_exact_ema_ar_dlbd(mm10_session, klf5_test_peaks, device):
     assert runner.n_forward_passes == 1
 
     mids = (ar_peaks["start"].to_numpy() + ar_peaks["end"].to_numpy()) // 2
-    ohe = pmnn.extract_seq_windows_onehot(pm, ar_peaks["chrom"].to_numpy(), mids - 1057, 2114)
+    ohe = _onehot_windows(ar_peaks["chrom"].to_numpy(), mids - 1057, 2114)
     ref = runner.model.predict_tracks(ohe, c=0)
 
     np.testing.assert_allclose(df["log1p_count"].to_numpy(), ref["log1p_count"], rtol=1e-5, atol=1e-5)
@@ -1037,7 +1041,7 @@ def test_cuthead_exact_ema_ar_dlbd(mm10_session, klf5_test_peaks, device):
         df["prob_right"].to_numpy(), ref["prob_1d"][:, 1, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5
     )
 
-    ohe_bg = pmnn.extract_seq_windows_onehot(pm, ar_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114)
+    ohe_bg = _onehot_windows(ar_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114)
     bheads = ["log_beta_L", "log_beta_R", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
     o_pk = runner.predict_windows(ohe[:128], bheads)
     o_bg = runner.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
@@ -1165,7 +1169,7 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
     assert r_ms.tether_to_bg_scale > 50.0
 
     mids = (dlbd_peaks["start"].to_numpy() + dlbd_peaks["end"].to_numpy()) // 2
-    ohe = pmnn.extract_seq_windows_onehot(pm, dlbd_peaks["chrom"].to_numpy(), mids - 1057, 2114)
+    ohe = _onehot_windows(dlbd_peaks["chrom"].to_numpy(), mids - 1057, 2114)
 
     for rc_flag in (False, True):
         pm.gvtrack_clear()

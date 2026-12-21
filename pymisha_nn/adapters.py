@@ -46,7 +46,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .engine import ModelRunner, _file_identity
-from .inputs import extract_seq_windows_onehot, extract_track_windows_tensor, get_chrom_sizes
+from .inputs import extract_track_windows_tensor, get_chrom_sizes
 
 _CHERIMOYA_HEADS = frozenset({"count", "profile", "profile_prob", "profile_counts"})
 _UNSET: Any = object()
@@ -581,7 +581,8 @@ def calibrate_cuthead_bias_center(
 
     all_chroms = np.concatenate(chrom_parts)
     all_starts = np.concatenate(start_parts)
-    x_np = extract_seq_windows_onehot(pm, all_chroms, all_starts, 2114)
+    windows = pd.DataFrame({"chrom": all_chroms, "start": all_starts, "end": all_starts + 2114})
+    x_np = pm.gseq_onehot(windows, pad=True, dtype=np.float32)
 
     total_sum = 0.0
     total_count = 0

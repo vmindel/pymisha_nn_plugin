@@ -1,6 +1,6 @@
 # `pymisha_nn` User Guide
 
-How to run PyTorch CNNs (`CutHeadV4`, `Cherimoya`, or your own DNA / multi-track `nn.Module`) **live on GPU inside `pymisha`** - usable directly in `gextract`, `gextract_torch`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, `glookup`, `gpartition`, `gextract_variants`, and `device="cuda"` verbs. Requires `pymisha >= 0.31.0` (tested against `0.32.1`).
+How to run PyTorch CNNs (`CutHeadV4`, `Cherimoya`, or your own DNA / multi-track `nn.Module`) **live on GPU inside `pymisha`** - usable directly in `gextract`, `gextract_torch`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, `glookup`, `gpartition`, `gextract_variants`, and `device="cuda"` verbs. Requires `pymisha >= 0.34.0` (tested against `0.36.0`).
 
 ---
 
@@ -337,7 +337,7 @@ Only the windows that reach an edit are scored again. `pmnn.gvtrack_create_model
 
 ### Recipe 6: Materialize Predictions as On-Disk `pymisha` Tracks (`gtrack_create_from_model`)
 
-`pm.gtrack_create(name, description, "klf5_G", iterator=20)` writes one head. For **multi-head** materialization in one query (profile heads of one runner share forward passes) with automatic provenance attributes and cross-DB overwrite protection, use `pmnn.gtrack_create_from_model`. On `pymisha >= 0.28`, dense `defval=nan` tracks whose chromosomes fit within `max_rows_per_shard` are written directly via `pm.gtrack_writer` (zero Parquet/PyArrow temp files, atomic swap + fsync); larger chromosomes or custom `defval` fall back to row-budgeted Parquet streaming (`O(max_rows_per_shard)` peak RAM) or dense/sparse staging - existing destination tracks are never deleted until GPU inference and staging succeed:
+`pm.gtrack_create(name, description, "klf5_G", iterator=20)` writes one head. For **multi-head** materialization in one query (profile heads of one runner share forward passes) with automatic provenance attributes and cross-DB overwrite protection, use `pmnn.gtrack_create_from_model`. With the default `intervals` and `defval`, a `binsize` equal to the runner's output bin size, and virtual tracks that are plain heads of one sequence runner, the tracks are written by `pm.gtrack_create_from_model` in a single pass of the model over the genome. Any other dense request (a scope, another `binsize`, a `defval`, track-input models, shifted or edited virtual tracks) is extracted chromosome by chromosome into `pm.gtrack_writer`, which stages the tracks and rolls back on error; `sparse=True` stages sparse tracks under temporary names and swaps them in with rollback. Existing destination tracks are never replaced until inference and staging succeed:
 
 ```python
 # Tip: write derived tracks to a project-local trackdb or dataset rather than cluttering ~/mm10!

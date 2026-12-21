@@ -32,7 +32,7 @@ cd pymisha_nn_plugin
 pip install -e .
 ```
 
-Requires Python `>=3.10`, `torch`, `numpy`, `pandas`, and `pymisha>=0.31.0` (model virtual tracks); optional `pyarrow` enables row-budgeted Parquet staging in `gtrack_create_from_model`.
+Requires Python `>=3.10`, `torch`, `numpy`, `pandas`, and `pymisha>=0.34.0` (model virtual tracks and `pm.gtrack_create_from_model`).
 
 ---
 
@@ -190,7 +190,7 @@ pmnn.gtrack_create_from_model(
 )
 ```
 
-Dense tracks with `defval=nan` whose chromosomes fit within `max_rows_per_shard` are written directly via `pm.gtrack_writer`; larger chromosomes or custom `defval` fall back to row-budgeted Parquet streaming or dense/sparse staging. In all paths, outputs and attributes are staged atomically with rollback on error, and cross-database overwrites (e.g., overwriting a parent genome track when writing to a separate `userpath` project DB) are refused upfront.
+With the default `intervals` and `defval`, a `binsize` equal to the runner's output bin size, and virtual tracks that are plain heads of one sequence runner, the tracks are written by `pm.gtrack_create_from_model` in a single pass of the model over the genome. Any other dense request (a scope, another `binsize`, a `defval`, track-input models, shifted or edited virtual tracks) is extracted chromosome by chromosome into `pm.gtrack_writer`, which stages the tracks and rolls back on error; `sparse=True` stages sparse tracks under temporary names and swaps them in with rollback. On every route an existing track is replaced only once the new one is complete, and cross-database overwrites (e.g., overwriting a parent genome track when writing to a separate `userpath` project DB) are refused upfront.
 
 ---
 
@@ -208,7 +208,7 @@ See [GUIDE.md](GUIDE.md) for detailed recipes and adapter-specific documentation
 
 ## Upgrading from 0.3
 
-- `pmnn.install(pm)` is no longer needed; it is a deprecated no-op that warns. Remove the call.
+- `pmnn.install(pm)` is gone (it was already a deprecated no-op); remove the call. The sequence one-hot helpers are gone too: use `pm.gseq_onehot(windows, pad=True, dtype=np.float32)`.
 - The window placement modes (`tiled`, `tile_size`, `tile_flank`, `supports_tiled`, `stitch_stride`, `stitch_blend`) are gone: `pymisha` places the windows. `stitch_stride` is now `stride`.
 - `reduce` takes `pymisha` virtual track function names (`mean`, `sum`, `max`, `min`, ...); `center`, `lse`, callables and `reduce_scope` are gone.
 - `rc_average` and `batch_size` belong to the runner, shared by its virtual tracks.
