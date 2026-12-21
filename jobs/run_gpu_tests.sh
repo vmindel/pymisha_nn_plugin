@@ -5,12 +5,12 @@
 #BSUB -R "rusage[mem=32000]"
 #BSUB -M 32000
 #BSUB -R "affinity[thread*4]"
-#BSUB -oo /home/labs/barkailab/vovam/projects/pymisha_nn/logs/gpu_test.%J.log
-#BSUB -eo /home/labs/barkailab/vovam/projects/pymisha_nn/logs/gpu_test.%J.err
+#BSUB -oo /home/labs/barkailab/vovam/VOVA_MODULES/pymisha_nn/logs/gpu_test.%J.log
+#BSUB -eo /home/labs/barkailab/vovam/VOVA_MODULES/pymisha_nn/logs/gpu_test.%J.err
 set -euo pipefail
 
 PY=/home/labs/barkailab/vovam/miniconda/envs/seqtfun031/bin/python
-PROJ=/home/labs/barkailab/vovam/projects/pymisha_nn
+PROJ=/home/labs/barkailab/vovam/VOVA_MODULES/pymisha_nn
 VPLOT=/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d
 
 export PYTHONNOUSERSITE=1

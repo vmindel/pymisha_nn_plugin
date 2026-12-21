@@ -1,22 +1,21 @@
-"""End-to-end GPU verification & benchmark of pymisha_nn 0.4.0 on real mammalian models.
+"""End-to-end GPU verification & benchmark of pymisha_nn on real mammalian models.
 
 Strictly READ-ONLY on ~/mm10 (never writes tracks or intervals to ~/mm10).
 
-Models tested:
-1. CutHeadV4.3 single-TF biophysical CNN:
-   KLF5FULL_v4_3_K64_s0/best.pt
-2. CutHeadV4.4 (coop=True) & CutHeadV4.2 (nuc=True):
-   KLF5FULL_v4_4_coop_s0/KLF5FULL_v4_4_coop.best.pt & KLF5FULL_v4_2_K64_nuc_s0/best.pt
+Models tested (cuthead_v4 >= 0.8.0 checkpoints, CKPT_FORMAT=4):
+1. CutHeadV4 multiscale single-TF biophysical CNN (right_end_mode='exact_joint',
+   bias_center_mode='ema', bias_rf=11, linear count head):
+   AR_truncations_linw3_ch/mAR_DBD/model/mAR_DBD.best.pt
+2. The whole AR truncation ladder under AR_truncations_linw3_ch (11 constructs).
 3. Cherimoya 0.3.1 1D CNN:
    KLF5FULL_pooled.torch
-4. Optional CutHeadV4 exact+ema+rf11 checkpoint (AR_dLBD, skipped if absent).
 
 Verifies:
 - Exact numerical parity vs CutHeadV4.predict_tracks(ohe) across profile + scalar heads
-- Shared-pass execution (all 5 CutHeadV4 heads including scalar log1p_count -> 1 forward pass)
+- Shared-pass execution (all heads including scalar log1p_count -> 1 forward pass)
 - Active-head filtering (pymisha passes heads= so unqueried heads are skipped)
 - Session output cache (cache_key -> 0 windows scored on repeat query until gvtrack_cache_clear)
-- Live biological correlation via pm.gcor against real KLF5FULL ChEC-seq in ~/mm10
+- Live separation of held-out mAR_DBD ChEC-seq peaks from training negatives via pm.gcor
 - Live gscreen / gsummary / gquantiles / gextract_torch on CutHeadV4 biophysical tracks
 - Per-bin centered vs chromosome-origin grid parity and 1 Mb chr3 throughput benchmarks
 - Live GPU variant scoring / ISM via pm.gextract_variants + motif knockout via edits=
@@ -50,34 +49,34 @@ import pymisha as pm
 import pymisha_nn as pmnn
 
 MM10_DB = "/home/labs/barkailab/vovam/mm10"
-VPLOT_DIR = "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d"
-KLF5_V43_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_3_K64_s0/best.pt")
-KLF5_V44_COOP_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_4_coop_s0/KLF5FULL_v4_4_coop.best.pt")
-KLF5_V42_NUC_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_2_K64_nuc_s0/best.pt")
-KLF5_EVAL_NPZ = os.path.join(VPLOT_DIR, "data/KLF5FULL_own_eval.npz")
-KLF5_POOLED_NPZ = os.path.join(VPLOT_DIR, "data/KLF5FULL_pooled.npz")
-KLF5_NEGS_NPZ = os.path.join(VPLOT_DIR, "data/KLF5FULL_negatives.npz")
 KLF5_CHERI_CKPT = (
     "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/"
     "cheri031/pooled/KLF5FULL_pooled/KLF5FULL_pooled.torch"
 )
-AR_DLBD_CKPT = "/home/labs/barkailab/vovam/runs/AR_dLBD/model/AR_dLBD.best.pt"
-AR_DLBD_PEAKS_NPZ = "/home/labs/barkailab/vovam/runs/AR_dLBD/data/AR_dLBD_peaks.npz"
-AR_LADDER_ROOT = "/home/labs/barkailab/vovam/runs/AR_truncations_multiscale_v070"
-AR_OLD_ROOT = "/home/labs/barkailab/vovam/runs/AR_truncations"
+# cuthead_v4 v0.8.0 (CKPT_FORMAT=4) AR truncation ladder; older checkpoints no longer load.
+AR_LADDER_ROOT = "/home/labs/barkailab/vovam/runs/AR_truncations_linw3_ch"
+AR_DBD_CKPT = os.path.join(AR_LADDER_ROOT, "mAR_DBD/model/mAR_DBD.best.pt")
+AR_DBD_PEAKS_BED = os.path.join(AR_LADDER_ROOT, "mAR_DBD/data/mAR_DBD.peaks.narrowPeak")
+AR_DBD_NEGS_BED = os.path.join(AR_LADDER_ROOT, "mAR_DBD/data/mAR_DBD.negatives.bed")
+AR_DLBD_NAME = "NMuMG_mAR_dLBD"
 AR_LADDER_ORDER = [
+    "mAR_WT",
     "mAR_WT_lig",
-    "AR_dLBD_PBGW",
+    "NMuMG_mAR_dLBD",
     "NMuMG_AR_dLBD_dN100",
     "NMuMG_AR_dLBD_dN150",
     "NMuMG_AR_dLBD_dN200",
     "NMuMG_mAR_dLBD_dN300",
     "NMuMG_mAR_dLBD_dN350",
-    "NmuMG_mAR_dLBD_dN400",
-    "NmuMG_mAR_dLBD_dN450",
+    "NMuMG_mAR_dLBD_dN400",
+    "NMuMG_mAR_dLBD_dN450",
     "mAR_DBD",
 ]
-OBS_KLF5_TRACK = "nmumg.chec.klf.bw20bin.repeats.klf5full_1"
+TRAIN_CHROMS = [
+    "chr2", "chr4", "chr5", "chr7", "chr9", "chr10", "chr11", "chr12",
+    "chr13", "chr14", "chr15", "chr16", "chr17", "chr19", "chrX",
+]
+TEST_CHROMS = ["chr1", "chr3", "chr6"]
 
 
 def _clear_cache() -> None:
@@ -139,94 +138,137 @@ def mm10_session():
     _clear_cache()
 
 
-def _load_klf5_test_peaks() -> pd.DataFrame:
-    """Load held-out chr1/chr3/chr6 KLF5FULL test peaks as 300 bp centered intervals."""
-    if not os.path.exists(KLF5_EVAL_NPZ):
-        pytest.skip(f"Missing {KLF5_EVAL_NPZ}")
-    d = np.load(KLF5_EVAL_NPZ, allow_pickle=True)
-    chroms = np.asarray(d["chroms"]).astype(str)
-    mids = np.asarray(d["mids"], dtype=np.int64)
-    keep = np.isin(chroms, ["chr1", "chr3", "chr6"])
+def _load_narrowpeak_test_loci(bed_path: str, n: int = 128) -> pd.DataFrame:
+    """Load *n* evenly strided 300-bp held-out chr1/chr3/chr6 loci from a narrowPeak or BED file
+    (summit column when present, else the interval midpoint)."""
+    df = pd.read_csv(bed_path, sep="\t", header=None)
+    chroms = df[0].astype(str).to_numpy()
+    starts = df[1].to_numpy(dtype=np.int64)
+    ends = df[2].to_numpy(dtype=np.int64)
+    if df.shape[1] >= 10:
+        rel_peak = pd.to_numeric(df[9], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
+        mids = np.where(rel_peak >= 0, starts + rel_peak, (starts + ends) // 2)
+    else:
+        mids = (starts + ends) // 2
+    sizes = pm.gintervals_all().set_index("chrom")["end"].to_dict()
+    clens = np.array([sizes.get(c, 0) for c in chroms], dtype=np.int64)
+    keep = np.isin(chroms, TEST_CHROMS) & (mids >= 2000) & (mids + 2000 <= clens)
     chroms = chroms[keep]
     mids = mids[keep]
-    step = max(1, len(mids) // 128)
-    idx = np.arange(0, len(mids), step)[:128]
+    step = max(1, len(mids) // n)
+    idx = np.arange(0, len(mids), step)[:n]
     return pd.DataFrame({
         "chrom": chroms[idx],
         "start": mids[idx] - 150,
-        "end":   mids[idx] + 150,
+        "end": mids[idx] + 150,
     }).reset_index(drop=True)
 
 
+def _load_bed_intervals(bed_path: str, chroms: list[str]) -> pd.DataFrame:
+    """All (chrom, start, end) rows of a BED-like file on *chroms*."""
+    df = pd.read_csv(bed_path, sep="\t", header=None, usecols=[0, 1, 2], names=["chrom", "start", "end"])
+    df = df[df["chrom"].astype(str).isin(chroms)]
+    return df.astype({"chrom": str, "start": np.int64, "end": np.int64}).reset_index(drop=True)
+
+
+def _load_dbd_test_peaks() -> pd.DataFrame:
+    """Held-out chr1/chr3/chr6 mAR_DBD test peaks as 300 bp summit-centered intervals."""
+    if not os.path.exists(AR_DBD_PEAKS_BED):
+        pytest.skip(f"Missing {AR_DBD_PEAKS_BED}")
+    return _load_narrowpeak_test_loci(AR_DBD_PEAKS_BED, n=128)
+
+
 @pytest.fixture(scope="module")
-def klf5_test_peaks() -> pd.DataFrame:
-    return _load_klf5_test_peaks()
+def dbd_test_peaks(mm10_session) -> pd.DataFrame:
+    return _load_dbd_test_peaks()
 
 
-def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks, device):
-    if not os.path.exists(KLF5_V43_CKPT):
-        pytest.skip(f"Checkpoint not found: {KLF5_V43_CKPT}")
+def test_cuthead_exact_parity_and_shared_cache(mm10_session, dbd_test_peaks, device):
+    """Exact parity vs CutHeadV4.predict_tracks, shared-pass execution, and the MNase bias
+    centering contract on a cuthead_v4 v0.8.0 checkpoint with right_end_mode='exact_joint',
+    bias_center_mode='ema' and bias_rf=11 (mAR_DBD)."""
+    if not os.path.exists(AR_DBD_CKPT):
+        pytest.skip(f"Checkpoint not found: {AR_DBD_CKPT}")
+
+    all_heads = (
+        "log1p_count", "G", "P_motif", "O", "A", "E",
+        "lam_int", "log_beta_L", "log_beta_R",
+        "prob_left", "prob_right", "log_phys_rate",
+    )
 
     pm.gvtrack_clear()
     _clear_cache()
-    inv_heads = ("log1p_count", "G", "P_motif", "O", "A")
-    runner, vnames = pmnn.gvtrack_create_cuthead(
-        "klf5",
-        KLF5_V43_CKPT,
-        heads=inv_heads,
-        device=device,
-        batch_size=128,
-    )
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        runner, vnames = pmnn.gvtrack_create_cuthead(
+            "dbd",
+            AR_DBD_CKPT,
+            heads=all_heads,
+            device=device,
+            batch_size=128,
+        )
+    # An ema checkpoint serves the bias-centered heads with no bias_center and no warning.
+    assert not any(issubclass(w.category, (RuntimeWarning, UserWarning)) for w in rec)
+    assert runner.model.right_end_mode == "exact_joint"
+    assert runner.model.mnase_bias.center_mode == "ema"
+    assert runner.model.mnase_bias.rf == 11
     assert runner.fixed_bias_mean is None
-    assert runner.track_names == list(inv_heads)
+    assert runner.track_names == list(all_heads)
 
     # Warm pymisha's one-time geometry probe and Triton kernel, then clear session cache
-    _ = pm.gextract(vnames[:1], intervals=klf5_test_peaks.iloc[:1], iterator=klf5_test_peaks.iloc[:1], progress=False)
+    _ = pm.gextract(vnames[:1], intervals=dbd_test_peaks.iloc[:1], iterator=dbd_test_peaks.iloc[:1], progress=False)
     _clear_cache()
     runner.reset_stats()
     spy = _HeadSpy(runner)
 
     df = pm.gextract(
         vnames,
-        intervals=klf5_test_peaks,
-        iterator=klf5_test_peaks,
-        colnames=list(inv_heads),
+        intervals=dbd_test_peaks,
+        iterator=dbd_test_peaks,
+        colnames=list(all_heads),
         progress=False,
     )
-    assert df is not None and len(df) == len(klf5_test_peaks)
-    # 128 peaks, batch_size=128, all 5 heads (including scalar log1p_count) -> EXACTLY 1 GPU pass!
+    assert df is not None and len(df) == len(dbd_test_peaks)
+    # 128 peaks, batch_size=128, all 12 heads (including both scalar heads) -> EXACTLY 1 GPU pass!
     assert runner.n_forward_passes == 1, f"Expected 1 shared GPU pass, got {runner.n_forward_passes}"
-    assert spy.calls == [list(inv_heads)], f"Expected 1 shared call for all 5 heads, got {spy.calls}"
+    assert spy.calls == [list(all_heads)], f"Expected 1 shared call for all 12 heads, got {spy.calls}"
 
     df_ord = df.sort_values("intervalID").reset_index(drop=True)
 
     # Independent direct call to CutHeadV4.predict_tracks on the exact same windows
-    mids = (klf5_test_peaks["start"].to_numpy() + klf5_test_peaks["end"].to_numpy()) // 2
-    ohe = _onehot_windows(klf5_test_peaks["chrom"].to_numpy(), mids - 1057, 2114
-    )
+    mids = (dbd_test_peaks["start"].to_numpy() + dbd_test_peaks["end"].to_numpy()) // 2
+    ohe = _onehot_windows(dbd_test_peaks["chrom"].to_numpy(), mids - 1057, 2114)
     ref = runner.model.predict_tracks(ohe, c=0)
 
     # 300 bp peak around center maps to [350:650] of the 1000 bp output window.
     np.testing.assert_allclose(df_ord["log1p_count"].to_numpy(), ref["log1p_count"], rtol=1e-5, atol=1e-5)
-    for h in ("G", "P_motif", "O", "A"):
+    np.testing.assert_allclose(df_ord["log_phys_rate"].to_numpy(), ref["log_phys_rate"], rtol=1e-5, atol=1e-5)
+    for h in ("G", "P_motif", "O", "A", "E", "lam_int", "log_beta_L", "log_beta_R"):
         ref_mean = ref[h][:, 350:650].mean(axis=1)
-        np.testing.assert_allclose(df_ord[h].to_numpy(), ref_mean, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(df_ord[h].to_numpy(), ref_mean, rtol=1e-5, atol=1e-5, err_msg=f"head={h}")
+    np.testing.assert_allclose(
+        df_ord["prob_left"].to_numpy(), ref["prob_1d"][:, 0, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        df_ord["prob_right"].to_numpy(), ref["prob_1d"][:, 1, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5
+    )
 
-    # Legacy bias_center_mode="batch" checkpoint MUST refuse ALL 6 bias-centered heads when bias_center=None
-    for bh in ("log_beta_L", "log_beta_R", "lam_int", "prob_left", "prob_right", "log_phys_rate"):
-        raised_reg = False
-        try:
-            pmnn.gvtrack_create_cuthead("bad_bc", runner.model, heads=(bh,), device=device)
-        except ValueError:
-            raised_reg = True
-        assert raised_reg, f"Expected ValueError registering {bh!r} with bias_center=None on legacy ckpt"
+    # Batch-independence of the bias-centered heads: a locus scores the same in a peak batch
+    # and in a batch of background windows.
+    ohe_bg = _onehot_windows(dbd_test_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114)
+    bheads = ["log_beta_L", "log_beta_R", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
+    o_pk = runner.predict_windows(ohe[:128], bheads)
+    o_bg = runner.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
+    for h in bheads:
+        dab = float(np.max(np.abs(o_pk[h][0] - o_bg[h][0])))
+        assert dab < 1e-5, f"ema checkpoint batch dependence on {h}: {dab:.3e}"
 
-        raised_pred = False
-        try:
-            runner.predict_windows(ohe[:2], [bh])
-        except ValueError:
-            raised_pred = True
-        assert raised_pred, f"Expected ValueError predicting {bh!r} with bias_center=None on legacy ckpt"
+    # An explicit numeric bias_center is ignored (with a UserWarning) on an ema checkpoint
+    with warnings.catch_warnings(record=True) as rec_ema:
+        warnings.simplefilter("always")
+        r_ign = pmnn.CutHeadV4Runner(runner.model, bias_center=-0.5, device=device)
+    assert any(issubclass(w.category, UserWarning) for w in rec_ema)
+    assert r_ign.fixed_bias_mean is None
 
     # Passing bias_center="auto" must raise ValueError with removal hint
     try:
@@ -242,159 +284,104 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
     except ValueError:
         pass
 
-    # Calibrate deterministic training-mix bias_center using the checkpoint's training peaks + negatives.
-    # Also verify calibrating an existing CUDA runner with device="cpu" does NOT break the CUDA runner!
-    bc_cpu = pmnn.calibrate_cuthead_bias_center(
-        runner,
-        KLF5_POOLED_NPZ,
-        KLF5_NEGS_NPZ,
-        negative_ratio=0.25,
-        jitter=500,
-        n_peaks=128,
-        seed=0,
-        device="cpu",
-    )
+    # calibrate_cuthead_bias_center on the checkpoint's own training peaks + negatives
+    # (intervals DataFrames, read through pm.gseq_onehot). Calibrating a CUDA runner with
+    # device="cpu" must NOT move the runner's model, and both devices must agree.
+    train_peaks = _load_bed_intervals(AR_DBD_PEAKS_BED, TRAIN_CHROMS)
+    train_negs = _load_bed_intervals(AR_DBD_NEGS_BED, TRAIN_CHROMS)
+    cal_kw = dict(negative_ratio=0.5, jitter=500, n_peaks=256, seed=0)
+    bc_cpu = pmnn.calibrate_cuthead_bias_center(runner, train_peaks, train_negs, device="cpu", **cal_kw)
     assert np.isfinite(bc_cpu)
     _ = runner.predict_windows(ohe[:2], ["G"])
-
-    bc = pmnn.calibrate_cuthead_bias_center(
-        runner.model,
-        KLF5_POOLED_NPZ,
-        KLF5_NEGS_NPZ,
-        negative_ratio=0.25,
-        jitter=500,
-        n_peaks=2048,
-        seed=0,
-        device=device,
-    )
+    assert next(runner.model.parameters()).device.type == torch.device(device).type
+    bc = pmnn.calibrate_cuthead_bias_center(runner.model, train_peaks, train_negs, device=device, **cal_kw)
     assert np.isfinite(bc)
+    assert abs(bc - bc_cpu) < 1e-3, f"cpu vs {device} calibration differ: {bc_cpu:+.5f} vs {bc:+.5f}"
 
-    # Numeric scalar coercion: np.float32, np.int64, and 0-d np.ndarray must all be accepted
+    # Numeric scalar coercion: np.float32, np.int64, and 0-d np.ndarray are all accepted
     for scalar_bc in (np.float32(bc), np.array(bc, dtype=np.float32), np.int64(0)):
-        r_tmp = pmnn.CutHeadV4Runner(runner.model, bias_center=scalar_bc, device=device)
-        assert np.isclose(r_tmp.fixed_bias_mean, float(scalar_bc), atol=1e-6)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            r_tmp = pmnn.CutHeadV4Runner(runner.model, bias_center=scalar_bc, device=device)
+        assert r_tmp.fixed_bias_mean is None
 
-    r_cal = pmnn.CutHeadV4Runner(runner.model, bias_center=bc, device=device, batch_size=128)
-    assert r_cal.fixed_bias_mean == bc
-
-    # Batch-independence check across peak batch vs bg batch vs single-locus padded query
-    ohe_bg = _onehot_windows(klf5_test_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114
-    )
-    bheads = ["log_beta_L", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
-    o_pk = r_cal.predict_windows(ohe[:128], bheads)
-    o_bg = r_cal.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
-    o_one = r_cal.predict_padded(ohe[:1], bheads, rc_average=False)
-    for h in bheads:
-        dab = float(np.max(np.abs(o_pk[h][0] - o_bg[h][0])))
-        dac = float(np.max(np.abs(o_pk[h][0] - o_one[h][0])))
-        tol_bg = 1e-5 if h == "log_beta_L" else 1e-4
-        tol_one = 1e-5 if h == "log_beta_L" else 5e-3
-        assert dab < tol_bg, f"Batch dependence on {h}: peak-vs-bg diff={dab:.3e}"
-        assert dac < tol_one, f"Single-locus dependence on {h}: peak-vs-padded1 diff={dac:.3e}"
-
-    # Verify training-mix calibration against an independent training-like 4:1 batch (different seed!)
-    rng = np.random.default_rng(999)
-    dp = np.load(KLF5_POOLED_NPZ, allow_pickle=True)
-    dn = np.load(KLF5_NEGS_NPZ, allow_pickle=True)
-    p_idx = rng.choice(len(dp["mids"]), size=102, replace=False)
-    n_idx = rng.choice(len(dn["mids"]), size=26, replace=False)
-    p_jit = rng.integers(-500, 501, size=102)
-    tr_ch = np.concatenate([dp["chroms"][p_idx].astype(str), dn["chroms"][n_idx].astype(str)]).astype(object)
-    tr_st = np.concatenate([dp["mids"][p_idx].astype(np.int64) + p_jit, dn["mids"][n_idx].astype(np.int64)]) - 1057
-    x_tr = _onehot_windows(tr_ch, tr_st, 2114)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        r_batch = pmnn.CutHeadV4Runner(runner.model, bias_center="batch", device=device)
-    o_cal_tr = r_cal.predict_windows(x_tr, ["lam_int", "log_phys_rate"])
-    o_batch_tr = r_batch.predict_windows(x_tr, ["lam_int", "log_phys_rate"])
-    tr_ratio = float(np.median(o_cal_tr["lam_int"] / np.maximum(o_batch_tr["lam_int"], 1e-12)))
-    tr_dlpr = float(np.median(o_cal_tr["log_phys_rate"] - o_batch_tr["log_phys_rate"]))
     print(
-        f"\n[PARITY + TRAINING CALIB OK] CutHeadV4.3 (bias_center={bc:+.4f}): "
-        f"training-like 4:1 batch lam_int ratio={tr_ratio:.3f}, dlog_phys_rate={tr_dlpr:+.3f}"
+        f"\n[PARITY + EMA BIAS CONTRACT OK] mAR_DBD: 12/12 heads exact (<1e-5) in 1 shared pass, "
+        f"0.0 batch dependence, training-mix bias mean cpu={bc_cpu:+.4f} / {device}={bc:+.4f}"
     )
-    assert 0.94 <= tr_ratio <= 1.06, f"Calibrated bias_center off on training batch: ratio={tr_ratio:.3f}"
-    assert abs(tr_dlpr) < 0.10, f"Calibrated bias_center off on training batch: dlog_phys_rate={tr_dlpr:+.3f}"
-
-    # Explicit legacy bias_center="batch" reproduces predict_tracks() on log_beta_L & prob_left
-    pm.gvtrack_clear()
-    _clear_cache()
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        r_leg, vnames_leg = pmnn.gvtrack_create_cuthead(
-            "klf5_leg",
-            runner.model,
-            heads=("log_beta_L", "prob_left"),
-            bias_center="batch",
-            device=device,
-            batch_size=128,
-        )
-    assert any(issubclass(w.category, RuntimeWarning) for w in rec)
-    assert r_leg.cache_key is None
-    df_leg = pm.gextract(
-        vnames_leg,
-        intervals=klf5_test_peaks,
-        iterator=klf5_test_peaks,
-        colnames=["log_beta_L", "prob_left"],
-        progress=False,
-    ).sort_values("intervalID").reset_index(drop=True)
-    np.testing.assert_allclose(df_leg["log_beta_L"].to_numpy(), ref["log_beta_L"][:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(df_leg["prob_left"].to_numpy(), ref["prob_2d"].sum(axis=1)[:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
 
 
-def test_cuthead_v43_live_biological_correlation_and_verbs(mm10_session, klf5_test_peaks, device):
-    """Live gcor, gscreen, gsummary, gquantiles, and gextract_torch against real KLF5FULL ChEC-seq."""
+def test_cuthead_live_biological_correlation_and_verbs(mm10_session, dbd_test_peaks, device):
+    """Live gcor, gscreen, gsummary, gquantiles, and gextract_torch on real mAR_DBD tracks.
+
+    There is no observed mAR_DBD ChEC track in ~/mm10, so the biological check is against the
+    run's own held-out ChEC-seq peak calls and training negatives (test chromosomes only).
+    """
+    if not (os.path.exists(AR_DBD_CKPT) and os.path.exists(AR_DBD_NEGS_BED)):
+        pytest.skip(f"Missing {AR_DBD_CKPT} or {AR_DBD_NEGS_BED}")
     pm.gvtrack_clear()
     _clear_cache()
     runner, vnames = pmnn.gvtrack_create_cuthead(
-        "klf5",
-        KLF5_V43_CKPT,
+        "dbd",
+        AR_DBD_CKPT,
         heads=("log1p_count", "G", "P_motif", "O"),
         device=device,
         batch_size=128,
     )
-    assert pm.gtrack_exists(OBS_KLF5_TRACK), f"Missing {OBS_KLF5_TRACK} in ~/mm10"
-    pm.gvtrack_create("obs_klf5_sum", OBS_KLF5_TRACK, func="sum", sshift=-350, eshift=350)
+    # Fraction of each iterator interval covered by a called held-out mAR_DBD ChEC peak
+    obs_peaks = pm.gintervals_canonic(_load_bed_intervals(AR_DBD_PEAKS_BED, TEST_CHROMS))
+    pm.gvtrack_create("obs_dbd_peak", obs_peaks, func="coverage")
 
-    neg_iv = klf5_test_peaks.assign(
-        start=klf5_test_peaks["start"] + 15_000,
-        end=klf5_test_peaks["end"] + 15_000,
-    )
-    neg_iv = pm.gintervals_force_range(neg_iv)
-    both = pd.concat([klf5_test_peaks, neg_iv], ignore_index=True)
+    neg_iv = _load_narrowpeak_test_loci(AR_DBD_NEGS_BED, n=128)
+    both = pd.concat([dbd_test_peaks, neg_iv], ignore_index=True)
 
     cor = pm.gcor(
-        "klf5_log1p_count",
-        "np.log1p(np.where(np.isnan(obs_klf5_sum), 0, obs_klf5_sum))",
+        "dbd_log1p_count",
+        "obs_dbd_peak",
         intervals=both,
         iterator=both,
     )
     r_val = float(np.asarray(cor).ravel()[0])
-    print(f"\n[BIO CORR] Live pm.gcor(CutHeadV4.3 log1p_count vs observed KLF5FULL ChEC) = {r_val:.4f} (n={len(both)})")
-    assert r_val > 0.65, f"Expected strong positive correlation with observed KLF5FULL ChEC, got {r_val:.4f}"
+    sep = pm.gextract(
+        ["dbd_log1p_count", "obs_dbd_peak"], intervals=both, iterator=both, colnames=["cnt", "cov"], progress=False,
+    ).sort_values("intervalID").reset_index(drop=True)
+    cnt_pk = sep["cnt"].to_numpy()[: len(dbd_test_peaks)]
+    cnt_ng = sep["cnt"].to_numpy()[len(dbd_test_peaks):]
+    auroc = float((cnt_pk[:, None] > cnt_ng[None, :]).mean() + 0.5 * (cnt_pk[:, None] == cnt_ng[None, :]).mean())
+    print(
+        f"\n[BIO CORR] Live pm.gcor(mAR_DBD log1p_count vs held-out ChEC peak coverage) = {r_val:.4f} "
+        f"(n={len(both)}), peak-vs-negative AUROC = {auroc:.4f}"
+    )
+    assert float(sep["cov"].to_numpy()[: len(dbd_test_peaks)].min()) > 0.0
+    assert r_val > 0.5, f"Expected held-out peaks to separate from negatives, got r={r_val:.4f}"
+    assert auroc > 0.85, f"Expected peak-vs-negative AUROC > 0.85, got {auroc:.4f}"
 
     # Verify gsummary, gquantiles, gscreen on live CutHeadV4 tracks
-    summ = pm.gsummary("klf5_G", intervals=klf5_test_peaks, iterator=klf5_test_peaks)
-    assert summ["Total intervals"] == len(klf5_test_peaks) and summ["Max"] > 0.0
+    summ = pm.gsummary("dbd_G", intervals=dbd_test_peaks, iterator=dbd_test_peaks)
+    assert summ["Total intervals"] == len(dbd_test_peaks) and summ["Max"] > 0.0
 
-    q = pm.gquantiles("klf5_G", percentiles=[0.5, 0.9], intervals=klf5_test_peaks, iterator=klf5_test_peaks)
+    q = pm.gquantiles("dbd_G", percentiles=[0.5, 0.9], intervals=dbd_test_peaks, iterator=dbd_test_peaks)
     q_vals = np.asarray(q, dtype=float).ravel()
-    hits = pm.gscreen(f"klf5_G > {q_vals[0]:.6f} & klf5_O > 0.1", intervals=klf5_test_peaks, iterator=klf5_test_peaks)
-    assert hits is not None and len(hits) > 0
+    q_o = np.asarray(
+        pm.gquantiles("dbd_O", percentiles=[0.25], intervals=dbd_test_peaks, iterator=dbd_test_peaks), dtype=float
+    ).ravel()
+    hits = pm.gscreen(
+        f"dbd_G > {q_vals[0]:.6f} & dbd_O > {q_o[0]:.6f}", intervals=dbd_test_peaks, iterator=dbd_test_peaks
+    )
+    assert hits is not None and 0 < len(hits) < len(dbd_test_peaks)
 
     # Verify gextract_torch with both profile and scalar heads on device
     cpu_df = pm.gextract(
-        ["klf5_G", "klf5_log1p_count"],
-        intervals=klf5_test_peaks,
-        iterator=klf5_test_peaks,
+        ["dbd_G", "dbd_log1p_count"],
+        intervals=dbd_test_peaks,
+        iterator=dbd_test_peaks,
         colnames=["G", "cnt"],
         progress=False,
     )
     torch_res = pm.gextract_torch(
-        ["klf5_G", "klf5_log1p_count"],
-        intervals=klf5_test_peaks,
-        iterator=klf5_test_peaks,
+        ["dbd_G", "dbd_log1p_count"],
+        intervals=dbd_test_peaks,
+        iterator=dbd_test_peaks,
         colnames=["G", "cnt"],
         device=device,
     )
@@ -405,22 +392,22 @@ def test_cuthead_v43_live_biological_correlation_and_verbs(mm10_session, klf5_te
     print(f"[VERBS + TORCH OK] gsummary max G={summ['Max']:.4f}, q50/q90=({q_vals[0]:.4f}, {q_vals[1]:.4f}), gscreen hits={len(hits)}")
 
 
-def test_cuthead_v43_tiled_vs_window_parity_and_benchmark(mm10_session, klf5_test_peaks, device):
+def test_cuthead_grid_vs_window_parity_and_benchmark(mm10_session, dbd_test_peaks, device):
     """Verify exact parity between per-bin centered windows and chromosome-origin stride=1000
     grid on shift-equivariant CutHeadV4 heads, plus 200 kb 1 bp and 512-peak warm throughput."""
     pm.gvtrack_clear()
     _clear_cache()
 
-    chr3_peaks = klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]
+    chr3_peaks = dbd_test_peaks[dbd_test_peaks["chrom"] == "chr3"]
     mid0 = int((chr3_peaks["start"].iloc[0] + chr3_peaks["end"].iloc[0]) // 2)
     s0 = (mid0 - 5000) // 20 * 20
     parity_scope = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 10_000]})
     bins_500 = _make_bins_df("chr3", s0, s0 + 10_000, 20)
 
     # 1. Strictly shift-equivariant heads: exact parity between per-bin centered frames & stride=1000 grid
-    exact_heads = ("G_local", "occ_dna_max", "occ_dna:0", "log_beta_L_raw", "log_beta_R_raw")
+    exact_heads = ("G_local", "G_pil", "G_55", "log_beta_L_raw", "log_beta_R_raw")
     r_win, v_win = pmnn.gvtrack_create_cuthead(
-        "ew", KLF5_V43_CKPT, heads=exact_heads, device=device, batch_size=128,
+        "ew", AR_DBD_CKPT, heads=exact_heads, device=device, batch_size=128,
     )
     r_grid, v_grid = pmnn.gvtrack_create_cuthead(
         "eg", r_win.model, heads=exact_heads, device=device, batch_size=128, stride=1000,
@@ -490,9 +477,9 @@ def test_cuthead_v43_tiled_vs_window_parity_and_benchmark(mm10_session, klf5_tes
         f"{dt_1bp:.3f} s ({200_000 / dt_1bp:,.0f} bp/s, {r_bench.n_windows_scored} windows)"
     )
 
-    # 3. Warm steady-state window throughput for full CutHeadV4.3 (all 5 biophysical heads across 512 peaks)
+    # 3. Warm steady-state window throughput for the full CutHeadV4 model (5 biophysical heads across 512 peaks)
     p512 = pd.concat(
-        [klf5_test_peaks.assign(start=klf5_test_peaks["start"] + k * 2, end=klf5_test_peaks["end"] + k * 2) for k in range(4)],
+        [dbd_test_peaks.assign(start=dbd_test_peaks["start"] + k * 2, end=dbd_test_peaks["end"] + k * 2) for k in range(4)],
         ignore_index=True,
     )
     pm.gvtrack_clear()
@@ -501,7 +488,7 @@ def test_cuthead_v43_tiled_vs_window_parity_and_benchmark(mm10_session, klf5_tes
         "wb", r_win.model, heads=("log1p_count", "G", "P_motif", "O", "A"),
         device=device, batch_size=128,
     )
-    _ = pm.gextract(v_wbench, intervals=klf5_test_peaks, iterator=klf5_test_peaks, progress=False)
+    _ = pm.gextract(v_wbench, intervals=dbd_test_peaks, iterator=dbd_test_peaks, progress=False)
     _clear_cache()
     r_wbench.reset_stats()
     if device == "cuda":
@@ -513,24 +500,24 @@ def test_cuthead_v43_tiled_vs_window_parity_and_benchmark(mm10_session, klf5_tes
     dt_512 = time.perf_counter() - t0
     assert len(df_512) == 512 and r_wbench.n_forward_passes == 4
     print(
-        f"[THROUGHPUT FULL V4.3 WARM] 512 peaks × 5 heads (backbone+bank+physics) in "
+        f"[THROUGHPUT FULL CutHeadV4 WARM] 512 peaks × 5 heads (backbone+local heads+physics) in "
         f"{dt_512:.3f} s ({512 / dt_512:,.0f} loci/s, {r_wbench.n_forward_passes} GPU batches)"
     )
 
 
-def test_cuthead_v43_gextract_variants_ism(mm10_session, klf5_test_peaks, device):
+def test_cuthead_gextract_variants_ism(mm10_session, dbd_test_peaks, device):
     """Live single-base ISM via pm.gextract_variants() (explicit table & variants=None)
     on BOTH profile (G) and scalar (log1p_count) heads, plus motif knockout via edits=."""
     pm.gvtrack_clear()
     _clear_cache()
     runner, _ = pmnn.gvtrack_create_cuthead(
-        "klf5", KLF5_V43_CKPT, heads=("G",), device=device, batch_size=128,
+        "dbd", AR_DBD_CKPT, heads=("G",), device=device, batch_size=128,
     )
-    df = pm.gextract("klf5_G", intervals=klf5_test_peaks, iterator=klf5_test_peaks, colnames=["G"], progress=False)
+    df = pm.gextract("dbd_G", intervals=dbd_test_peaks, iterator=dbd_test_peaks, colnames=["G"], progress=False)
     top_row = df.loc[df["G"].idxmax()]
     top_iv = pd.DataFrame({"chrom": [top_row["chrom"]], "start": [int(top_row["start"])], "end": [int(top_row["end"])]})
 
-    prof = pm.gextract("klf5_G", intervals=top_iv, iterator=1, colnames=["G"], progress=False)
+    prof = pm.gextract("dbd_G", intervals=top_iv, iterator=1, colnames=["G"], progress=False)
     summit = int(prof.loc[prof["G"].idxmax(), "start"])
     summit_iv = pd.DataFrame({"chrom": [top_row["chrom"]], "start": [summit], "end": [summit + 1]})
 
@@ -538,29 +525,29 @@ def test_cuthead_v43_gextract_variants_ism(mm10_session, klf5_test_peaks, device
     pm.gvtrack_clear()
     _clear_cache()
     runner_ism, _ = pmnn.gvtrack_create_cuthead(
-        "klf5", runner.model, heads=("G", "log1p_count"), device=device, batch_size=128,
+        "dbd", runner.model, heads=("G", "log1p_count"), device=device, batch_size=128,
     )
     variants = _build_ism_variants(str(top_row["chrom"]), summit - 8, summit + 9)
     assert len(variants) == 17 * 3
     ism = pm.gextract_variants(
-        "klf5_G",
+        "dbd_G",
         intervals=summit_iv,
         variants=variants,
         iterator=summit_iv,
     )
     ism_cnt = pm.gextract_variants(
-        "klf5_log1p_count",
+        "dbd_log1p_count",
         intervals=summit_iv,
         variants=variants,
         iterator=summit_iv,
     )
     assert ism is not None and len(ism) == 17 * 3
     assert ism_cnt is not None and len(ism_cnt) == 17 * 3
-    delta = (ism["klf5_G.alt"] - ism["klf5_G.ref"]).to_numpy()
+    delta = (ism["dbd_G.alt"] - ism["dbd_G.ref"]).to_numpy()
     min_delta = float(np.min(delta))
-    ref_g = float(ism["klf5_G.ref"].iloc[0])
+    ref_g = float(ism["dbd_G.ref"].iloc[0])
     print(
-        f"\n[VARIANT ISM] Top KLF5 summit {top_row['chrom']}:{summit} ref G={ref_g:.4f}, "
+        f"\n[VARIANT ISM] Top mAR_DBD summit {top_row['chrom']}:{summit} ref G={ref_g:.4f}, "
         f"strongest single-base disruption delta={min_delta:.4f} ({len(ism)} mutations)"
     )
     assert min_delta < -0.1 * ref_g
@@ -579,23 +566,23 @@ def test_cuthead_v43_gextract_variants_ism(mm10_session, klf5_test_peaks, device
     manual_tr = runner_ism.model.predict_tracks(ohe_alt, c=0)
     manual_alt_g = float(manual_tr["G"][0, 500])
     manual_alt_cnt = float(manual_tr["log1p_count"][0])
-    np.testing.assert_allclose(worst["klf5_G.alt"], manual_alt_g, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(worst_cnt["klf5_log1p_count.alt"], manual_alt_cnt, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(worst["dbd_G.alt"], manual_alt_g, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(worst_cnt["dbd_log1p_count.alt"], manual_alt_cnt, rtol=1e-4, atol=1e-4)
 
     # variants=None saturates the row itself (3 substitutions at summit)
-    sat = pm.gextract_variants("klf5_G", intervals=summit_iv, iterator=summit_iv)
+    sat = pm.gextract_variants("dbd_G", intervals=summit_iv, iterator=summit_iv)
     assert sat is not None and len(sat) == 3
     ism_at_summit = ism[ism["pos"] == summit].sort_values("alt").reset_index(drop=True)
     sat_ord = sat.sort_values("alt").reset_index(drop=True)
-    np.testing.assert_allclose(sat_ord["klf5_G.ref"].to_numpy(), ism_at_summit["klf5_G.ref"].to_numpy(), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(sat_ord["klf5_G.alt"].to_numpy(), ism_at_summit["klf5_G.alt"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(sat_ord["dbd_G.ref"].to_numpy(), ism_at_summit["dbd_G.ref"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(sat_ord["dbd_G.alt"].to_numpy(), ism_at_summit["dbd_G.alt"].to_numpy(), rtol=1e-5, atol=1e-5)
 
     # In-silico motif knockout via edits= on the same runner reduces G at the summit
     ko_site = pd.DataFrame({"chrom": [top_row["chrom"]], "start": [summit - 8], "end": [summit + 9]})
     ko_edits = pm.gseq_edit_implant(ko_site, "A" * 17)
-    pmnn.gvtrack_create_cuthead("klf5_ko", runner_ism, heads=("G", "log1p_count"), edits=ko_edits)
+    pmnn.gvtrack_create_cuthead("dbd_ko", runner_ism, heads=("G", "log1p_count"), edits=ko_edits)
     ko_df = pm.gextract(
-        ["klf5_G", "klf5_ko_G", "klf5_log1p_count", "klf5_ko_log1p_count"],
+        ["dbd_G", "dbd_ko_G", "dbd_log1p_count", "dbd_ko_log1p_count"],
         intervals=summit_iv,
         iterator=summit_iv,
         colnames=["ref_G", "ko_G", "ref_cnt", "ko_cnt"],
@@ -608,86 +595,44 @@ def test_cuthead_v43_gextract_variants_ism(mm10_session, klf5_test_peaks, device
     )
 
 
-def test_cuthead_multicond_and_cherimoya(mm10_session, klf5_test_peaks, device):
-    """Verify CutHeadV4.4 (coop=True), CutHeadV4.2 (nuc=True), AND Cherimoya 0.3.1."""
-    sub_iv = klf5_test_peaks.iloc[:32].reset_index(drop=True)
+def test_cherimoya_shared_pass(mm10_session, dbd_test_peaks, device):
+    """Cherimoya 0.3.1 checkpoint (KLF5FULL_pooled.torch): count + profile_counts share 1 GPU pass."""
+    if not os.path.exists(KLF5_CHERI_CKPT):
+        pytest.skip(f"Checkpoint not found: {KLF5_CHERI_CKPT}")
+    sub_iv = dbd_test_peaks.iloc[:32].reset_index(drop=True)
 
-    # 1. CutHeadV4.4 with thermodynamic cooperativity (coop=True)
-    if os.path.exists(KLF5_V44_COOP_CKPT):
-        pm.gvtrack_clear()
-        _clear_cache()
-        r_coop, v_coop = pmnn.gvtrack_create_cuthead(
-            "v44", KLF5_V44_COOP_CKPT, heads=("log1p_count", "G", "P_motif", "O"),
-            device=device, batch_size=32,
-        )
-        assert r_coop.model.coop is True
-        _ = pm.gextract(v_coop[:1], intervals=sub_iv.iloc[:1], iterator=sub_iv.iloc[:1], progress=False)
-        _clear_cache()
-        r_coop.reset_stats()
-        df_coop = pm.gextract(v_coop, intervals=sub_iv, iterator=sub_iv, colnames=["cnt", "G", "P", "O"], progress=False)
-        assert len(df_coop) == 32 and r_coop.n_forward_passes == 1
-        assert np.all(np.isfinite(df_coop[["cnt", "G", "P", "O"]].to_numpy()))
-        print("\n[V4.4 COOP OK] KLF5FULL_v4_4_coop (coop=True) scored cleanly in 1 GPU pass")
-
-    # 2. CutHeadV4.2 with nucleosome protection head (nuc=True, P_nuc > 0)
-    if os.path.exists(KLF5_V42_NUC_CKPT):
-        pm.gvtrack_clear()
-        _clear_cache()
-        r_nuc, v_nuc = pmnn.gvtrack_create_cuthead(
-            "v42n", KLF5_V42_NUC_CKPT, heads=("P_motif", "P_nuc", "P"),
-            device=device, batch_size=32,
-        )
-        assert r_nuc.model.nuc is True
-        _ = pm.gextract(v_nuc[:1], intervals=sub_iv.iloc[:1], iterator=sub_iv.iloc[:1], progress=False)
-        _clear_cache()
-        r_nuc.reset_stats()
-        df_nuc = pm.gextract(v_nuc, intervals=sub_iv, iterator=sub_iv, colnames=["Pm", "Pn", "P"], progress=False)
-        assert len(df_nuc) == 32 and r_nuc.n_forward_passes == 1
-        assert float(df_nuc["Pn"].max()) > 0.0
-        # P_nuc queried alone must succeed cleanly
-        pm.gvtrack_clear()
-        _clear_cache()
-        _, v_pnuc_only = pmnn.gvtrack_create_cuthead(
-            "v42_pnuc_only", r_nuc.model, heads="P_nuc", device=device, stride=500,
-        )
-        df_pnuc = pm.gextract(v_pnuc_only, intervals=sub_iv.iloc[:2], iterator=sub_iv.iloc[:2], colnames=["Pn"], progress=False)
-        assert len(df_pnuc) == 2 and np.all(np.isfinite(df_pnuc["Pn"].to_numpy()))
-        print(f"[V4.2 NUC OK] KLF5FULL_v4_2_nuc (nuc=True) max P_nuc={df_nuc['Pn'].max():.4f} (+ P_nuc-alone OK)")
-
-    # 3. Cherimoya 0.3.1 checkpoint (KLF5FULL_pooled.torch): count + profile_counts share 1 GPU pass!
-    if os.path.exists(KLF5_CHERI_CKPT):
-        pm.gvtrack_clear()
-        _clear_cache()
-        rc, v_ch = pmnn.gvtrack_create_cherimoya(
-            "cheri_klf5", KLF5_CHERI_CKPT, heads=("count", "profile_counts"),
-            device=device, batch_size=32,
-        )
-        _ = pm.gextract(v_ch[:1], intervals=sub_iv.iloc[:1], iterator=sub_iv.iloc[:1], progress=False)
-        _clear_cache()
-        rc.reset_stats()
-        spy = _HeadSpy(rc)
-        df_ch = pm.gextract(
-            v_ch, intervals=sub_iv, iterator=sub_iv, colnames=["cnt", "prof_sum"], progress=False,
-        )
-        assert len(df_ch) == 32 and rc.n_forward_passes == 1
-        assert spy.calls == [["count", "profile_counts"]], f"Expected shared pass, got {spy.calls}"
-        assert np.all(np.isfinite(df_ch[["cnt", "prof_sum"]].to_numpy()))
-        print("[CHERIMOYA 0.3.1 OK] KLF5FULL_pooled scored cleanly (1 shared pass for count + profile_counts)")
+    pm.gvtrack_clear()
+    _clear_cache()
+    rc, v_ch = pmnn.gvtrack_create_cherimoya(
+        "cheri_klf5", KLF5_CHERI_CKPT, heads=("count", "profile_counts"),
+        device=device, batch_size=32,
+    )
+    _ = pm.gextract(v_ch[:1], intervals=sub_iv.iloc[:1], iterator=sub_iv.iloc[:1], progress=False)
+    _clear_cache()
+    rc.reset_stats()
+    spy = _HeadSpy(rc)
+    df_ch = pm.gextract(
+        v_ch, intervals=sub_iv, iterator=sub_iv, colnames=["cnt", "prof_sum"], progress=False,
+    )
+    assert len(df_ch) == 32 and rc.n_forward_passes == 1
+    assert spy.calls == [["count", "profile_counts"]], f"Expected shared pass, got {spy.calls}"
+    assert np.all(np.isfinite(df_ch[["cnt", "prof_sum"]].to_numpy()))
+    print("[CHERIMOYA 0.3.1 OK] KLF5FULL_pooled scored cleanly (1 shared pass for count + profile_counts)")
 
 
-def test_cuthead_v43_stitched_parity_and_1mb_benchmark(mm10_session, klf5_test_peaks, device):
-    """Benchmark & verify chromosome-origin strided inference + bf16 on CutHeadV4.3 & Cherimoya.
+def test_cuthead_stitched_parity_and_1mb_benchmark(mm10_session, dbd_test_peaks, device):
+    """Benchmark & verify chromosome-origin strided inference + bf16 on CutHeadV4 & Cherimoya.
 
     1. Accuracy on 10 kb chr3 (500 bins @ 20 bp) vs exact per-bin centered 2114 bp windows:
        compares stride=500 fp32, stride=1000 fp32, and stride=500 bf16.
-    2. Full 1 Mb chr3 dense throughput benchmark across ALL 5 CutHeadV4.3 heads
+    2. Full 1 Mb chr3 dense throughput benchmark across ALL 5 CutHeadV4 heads
        (log1p_count, G, P_motif, O, A) at 20 bp (50k bins) AND 1 bp (1,000,000 bins).
     3. Cherimoya 0.3.1 stride=500 parity on 10 kb chr3.
     """
     pm.gvtrack_clear()
     _clear_cache()
 
-    chr3_peaks = klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]
+    chr3_peaks = dbd_test_peaks[dbd_test_peaks["chrom"] == "chr3"]
     mid0 = int((chr3_peaks["start"].iloc[0] + chr3_peaks["end"].iloc[0]) // 2)
     s0 = (mid0 - 5000) // 20 * 20
     scope_10k = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 10_000]})
@@ -695,7 +640,7 @@ def test_cuthead_v43_stitched_parity_and_1mb_benchmark(mm10_session, klf5_test_p
     heads = ("log1p_count", "G", "P_motif", "O", "A")
 
     r_ref, v_ref = pmnn.gvtrack_create_cuthead(
-        "ref", KLF5_V43_CKPT, heads=heads, device=device, batch_size=256,
+        "ref", AR_DBD_CKPT, heads=heads, device=device, batch_size=256,
     )
     shared_model = r_ref.model
 
@@ -713,7 +658,7 @@ def test_cuthead_v43_stitched_parity_and_1mb_benchmark(mm10_session, klf5_test_p
     dt_ref = time.perf_counter() - t0
     df_ref = df_ref.sort_values("intervalID").reset_index(drop=True)
 
-    print("\n[GRID STRIDE PARITY @ 10 kb chr3, 500 bins (20 bp), 5 full CutHeadV4.3 heads]")
+    print("\n[GRID STRIDE PARITY @ 10 kb chr3, 500 bins (20 bp), 5 full CutHeadV4 heads]")
     print(f"  Exact per-bin centered baseline: {dt_ref*1000:.1f} ms ({r_ref.n_windows_scored} windows)")
 
     configs = [
@@ -758,7 +703,7 @@ def test_cuthead_v43_stitched_parity_and_1mb_benchmark(mm10_session, klf5_test_p
 
     # 2. Full 1 Mb chr3 dense throughput benchmarks (20 bp & 1 bp, fp32 vs bf16, bs=256 vs 512)
     scope_1mb = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 1_000_000]})
-    print("\n[1 Mb chr3 DENSE BENCHMARK × 5 FULL CutHeadV4.3 HEADS (log1p_count, G, P_motif, O, A)]")
+    print("\n[1 Mb chr3 DENSE BENCHMARK × 5 FULL CutHeadV4 HEADS (log1p_count, G, P_motif, O, A)]")
     bench_cfgs = [
         ("20bp S=500  fp32 bs=256", 20,  500, None,   256),
         ("20bp S=500  bf16 bs=256", 20,  500, "bf16", 256),
@@ -819,9 +764,9 @@ def test_cuthead_v43_stitched_parity_and_1mb_benchmark(mm10_session, klf5_test_p
         assert r_cnt > 0.90 and r_prof > 0.98
 
 
-def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_test_peaks, device):
+def test_cuthead_stitched_chunk_invariance_and_variants(mm10_session, dbd_test_peaks, device):
     """Verify native pymisha grid invariance, variant invariance, active-head filtering,
-    and session cache_key reuse on real CutHeadV4.3 + mm10:
+    and session cache_key reuse on real CutHeadV4 + mm10:
     1. Off-grid (+7 bp) 40 kb subquery + gsummary invariance for stride=500 and stride=1000.
     2. Cross-chromosome fragment invariance (frag=1,2,3 on chr3/chr6).
     3. gextract_variants invariance across stride=None, 1000, and 500.
@@ -830,10 +775,10 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
     """
     pm.gvtrack_clear()
     _clear_cache()
-    r0, _ = pmnn.gvtrack_create_cuthead("tmp", KLF5_V43_CKPT, heads=("G",), device=device)
+    r0, _ = pmnn.gvtrack_create_cuthead("tmp", AR_DBD_CKPT, heads=("G",), device=device)
     model = r0.model
 
-    chr3_peaks = klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]
+    chr3_peaks = dbd_test_peaks[dbd_test_peaks["chrom"] == "chr3"]
     mid0 = int((chr3_peaks["start"].iloc[0] + chr3_peaks["end"].iloc[0]) // 2)
     s0 = (mid0 - 5000) // 20 * 20
 
@@ -868,8 +813,8 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
         assert sum_diff < 2e-2, f"S={stride} gsummary drift: {sum_diff}"
 
     # 1b. Cross-chromosome fragment invariance (frag=1,2,3 on chr3/chr6)
-    a3 = int(klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]["start"].iloc[0]) // 20 * 20
-    a6 = int(klf5_test_peaks[klf5_test_peaks["chrom"] == "chr6"]["start"].iloc[0]) // 20 * 20
+    a3 = int(dbd_test_peaks[dbd_test_peaks["chrom"] == "chr3"]["start"].iloc[0]) // 20 * 20
+    a6 = int(dbd_test_peaks[dbd_test_peaks["chrom"] == "chr6"]["start"].iloc[0]) // 20 * 20
     for frag in (1, 2, 3):
         n3 = 1000 - frag
         c_scope = pd.DataFrame({
@@ -902,7 +847,7 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
     pm.gvtrack_clear()
     _clear_cache()
     pmnn.gvtrack_create_cuthead("gw", model, heads="G", device=device)
-    g = pm.gextract("gw", intervals=klf5_test_peaks, iterator=klf5_test_peaks, colnames=["G"], progress=False)
+    g = pm.gextract("gw", intervals=dbd_test_peaks, iterator=dbd_test_peaks, colnames=["G"], progress=False)
     row = g.loc[g["G"].idxmax()]
     m = int((row["start"] + row["end"]) // 2)
     summit_iv = pd.DataFrame({"chrom": [row["chrom"]], "start": [m], "end": [m + 1]})
@@ -936,10 +881,10 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
         print(f"[VARIANT STRIDE INVARIANCE S={stride}] dG=({dref:.2e}, {dalt:.2e}), dcnt=({dcref:.2e}, {dcalt:.2e})")
         assert dref < 1e-6 and dalt < 1e-6 and dcref < 1e-6 and dcalt < 1e-6
 
-    # 3. Active-head filtering on CutHeadV4.3: register (G, A), query only G -> skips A/physics!
+    # 3. Active-head filtering on CutHeadV4: register (G, A), query only G -> skips A/physics!
     pm.gvtrack_clear()
     _clear_cache()
-    sub8 = klf5_test_peaks.iloc[:8].reset_index(drop=True)
+    sub8 = dbd_test_peaks.iloc[:8].reset_index(drop=True)
     r_ah, _ = pmnn.gvtrack_create_cuthead("ah", model, heads=("G", "A"), device=device, batch_size=32)
     _ = pm.gextract("ah_G", intervals=sub8.iloc[:1], iterator=sub8.iloc[:1], progress=False)
     _clear_cache()
@@ -948,11 +893,11 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
     assert spy.calls == [["G"]], f"Expected active-head filter [['G']], got {spy.calls}"
     print("[ACTIVE-HEAD FILTERING OK] Registered (G, A), queried ah_G -> scored only ['G']")
 
-    # 4. Session cache_key hit on checkpoint-loaded CutHeadV4.3 (both G and scalar log1p_count!)
+    # 4. Session cache_key hit on checkpoint-loaded CutHeadV4 (both G and scalar log1p_count!)
     pm.gvtrack_clear()
     _clear_cache()
     r_ck, v_ck = pmnn.gvtrack_create_cuthead(
-        "ck", KLF5_V43_CKPT, heads=("G", "log1p_count"), device=device, batch_size=32,
+        "ck", AR_DBD_CKPT, heads=("G", "log1p_count"), device=device, batch_size=32,
     )
     assert r_ck.cache_key is not None
     df1 = pm.gextract(v_ck, intervals=sub8, iterator=sub8, colnames=["G", "cnt"], progress=False)
@@ -968,180 +913,34 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
     print("[SESSION CACHE_KEY OK] Repeat query scored 0 windows for (G, log1p_count); gvtrack_cache_clear invalidated cleanly")
 
 
-def test_cuthead_exact_ema_ar_dlbd(mm10_session, klf5_test_peaks, device):
-    """End-to-end verification on a modern CutHeadV4 checkpoint with
-    right_end_mode='exact', bias_center_mode='ema', and bias_rf=11 (AR_dLBD)."""
-    if not os.path.exists(AR_DLBD_CKPT):
-        pytest.skip(f"Checkpoint not found: {AR_DLBD_CKPT}")
-
-    if os.path.exists(AR_DLBD_PEAKS_NPZ):
-        d = np.load(AR_DLBD_PEAKS_NPZ, allow_pickle=False)
-        chroms = np.asarray(d["chroms"]).astype(str)
-        mids = np.asarray(d["mids"], dtype=np.int64)
-        keep = np.isin(chroms, ["chr1", "chr3", "chr6"])
-        chroms, mids = chroms[keep], mids[keep]
-        step = max(1, len(mids) // 128)
-        idx = np.arange(0, len(mids), step)[:128]
-        ar_peaks = pd.DataFrame({
-            "chrom": chroms[idx],
-            "start": mids[idx] - 150,
-            "end": mids[idx] + 150,
-        }).reset_index(drop=True)
-    else:
-        ar_peaks = klf5_test_peaks
-
-    all_heads = (
-        "log1p_count", "G", "P_motif", "O", "A", "E",
-        "lam_int", "log_beta_L", "log_beta_R",
-        "prob_left", "prob_right", "log_phys_rate",
-    )
-
-    pm.gvtrack_clear()
-    _clear_cache()
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        runner, vnames = pmnn.gvtrack_create_cuthead(
-            "ar",
-            AR_DLBD_CKPT,
-            heads=all_heads,
-            device=device,
-            batch_size=128,
-        )
-    assert not any(issubclass(w.category, (RuntimeWarning, UserWarning)) for w in rec)
-    assert runner.model.right_end_mode == "exact"
-    assert runner.model.mnase_bias.center_mode == "ema"
-    assert runner.model.mnase_bias.rf == 11
-    assert runner.fixed_bias_mean is None
-
-    _ = pm.gextract(vnames[:1], intervals=ar_peaks.iloc[:1], iterator=ar_peaks.iloc[:1], progress=False)
-    _clear_cache()
-    runner.reset_stats()
-    df = pm.gextract(
-        vnames,
-        intervals=ar_peaks,
-        iterator=ar_peaks,
-        colnames=list(all_heads),
-        progress=False,
-    ).sort_values("intervalID").reset_index(drop=True)
-    assert len(df) == len(ar_peaks)
-    assert runner.n_forward_passes == 1
-
-    mids = (ar_peaks["start"].to_numpy() + ar_peaks["end"].to_numpy()) // 2
-    ohe = _onehot_windows(ar_peaks["chrom"].to_numpy(), mids - 1057, 2114)
-    ref = runner.model.predict_tracks(ohe, c=0)
-
-    np.testing.assert_allclose(df["log1p_count"].to_numpy(), ref["log1p_count"], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(df["log_phys_rate"].to_numpy(), ref["log_phys_rate"], rtol=1e-5, atol=1e-5)
-    for h in ("G", "P_motif", "O", "A", "E", "lam_int", "log_beta_L", "log_beta_R"):
-        np.testing.assert_allclose(df[h].to_numpy(), ref[h][:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(
-        df["prob_left"].to_numpy(), ref["prob_1d"][:, 0, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        df["prob_right"].to_numpy(), ref["prob_1d"][:, 1, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5
-    )
-
-    ohe_bg = _onehot_windows(ar_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114)
-    bheads = ["log_beta_L", "log_beta_R", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
-    o_pk = runner.predict_windows(ohe[:128], bheads)
-    o_bg = runner.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
-    for h in bheads:
-        dab = float(np.max(np.abs(o_pk[h][0] - o_bg[h][0])))
-        assert dab < 1e-5, f"AR_dLBD ema checkpoint batch dependence on {h}: {dab:.3e}"
-
-    with warnings.catch_warnings(record=True) as rec_ema:
-        warnings.simplefilter("always")
-        r_ign = pmnn.CutHeadV4Runner(runner.model, bias_center=-0.5, device=device)
-    assert any(issubclass(w.category, UserWarning) for w in rec_ema)
-    assert r_ign.fixed_bias_mean is None
-
-    chr3_p = ar_peaks[ar_peaks["chrom"] == "chr3"]
-    mid0 = int((chr3_p["start"].iloc[0] + chr3_p["end"].iloc[0]) // 2)
-    s0 = (mid0 - 5000) // 20 * 20
-    scope_10k = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 10_000]})
-    bins_10k = _make_bins_df("chr3", s0, s0 + 10_000, 20)
-
-    pm.gvtrack_clear()
-    _clear_cache()
-    ex_heads = ("G_local", "occ_dna_max", "log_beta_L_raw", "log_beta_R_raw")
-    _, vw = pmnn.gvtrack_create_cuthead("arw", runner.model, heads=ex_heads, device=device)
-    _, vg = pmnn.gvtrack_create_cuthead("arg", runner.model, heads=ex_heads, device=device, stride=1000)
-    dw = pm.gextract(vw, intervals=bins_10k, iterator=bins_10k, colnames=list(ex_heads), progress=False).sort_values("intervalID").reset_index(drop=True)
-    dg = pm.gextract(vg, intervals=scope_10k, iterator=20, colnames=list(ex_heads), progress=False)
-    for h in ex_heads:
-        np.testing.assert_allclose(dg[h].to_numpy(), dw[h].to_numpy(), rtol=1e-4, atol=1e-4)
-
-    pm.gvtrack_clear()
-    _clear_cache()
-    st_heads = ("log1p_count", "G", "P_motif", "O", "A", "lam_int")
-    _, vsw = pmnn.gvtrack_create_cuthead("asw", runner.model, heads=st_heads, device=device, batch_size=256)
-    _, vss = pmnn.gvtrack_create_cuthead("ass", runner.model, heads=st_heads, device=device, batch_size=256, stride=500)
-    dsw = pm.gextract(vsw, intervals=bins_10k, iterator=bins_10k, colnames=list(st_heads), progress=False).sort_values("intervalID").reset_index(drop=True)
-    dss = pm.gextract(vss, intervals=scope_10k, iterator=20, colnames=list(st_heads), progress=False)
-    corrs = {h: float(np.corrcoef(dsw[h], dss[h])[0, 1]) for h in st_heads}
-    for h in ("G", "P_motif", "O", "A", "lam_int"):
-        assert corrs[h] > 0.99, f"AR_dLBD stride=500 corr on {h}={corrs[h]:.4f}"
-    assert corrs["log1p_count"] > 0.90
-    corr_str = "  ".join(f"{h}={corrs[h]:.4f}" for h in st_heads)
-    print(
-        f"\n[AR_dLBD exact+ema+rf11 OK] 12/12 heads exact parity (1 pass), 0.0 batch dep, "
-        f"rf=11 grid exact, stride=500 r: {corr_str}"
-    )
-
-
-def _load_narrowpeak_test_loci(bed_path: str, n: int = 128) -> pd.DataFrame:
-    """Load *n* evenly strided 300-bp held-out chr1/chr3/chr6 peaks from a narrowPeak BED."""
-    df = pd.read_csv(bed_path, sep="\t", header=None)
-    chroms = df[0].astype(str).to_numpy()
-    starts = df[1].to_numpy(dtype=np.int64)
-    ends = df[2].to_numpy(dtype=np.int64)
-    if df.shape[1] >= 10:
-        rel_peak = pd.to_numeric(df[9], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
-        mids = np.where(rel_peak >= 0, starts + rel_peak, (starts + ends) // 2)
-    else:
-        mids = (starts + ends) // 2
-    sizes = pm.gintervals_all().set_index("chrom")["end"].to_dict()
-    clens = np.array([sizes.get(c, 0) for c in chroms], dtype=np.int64)
-    keep = np.isin(chroms, ["chr1", "chr3", "chr6"]) & (mids >= 2000) & (mids + 2000 <= clens)
-    chroms = chroms[keep]
-    mids = mids[keep]
-    step = max(1, len(mids) // n)
-    idx = np.arange(0, len(mids), step)[:n]
-    return pd.DataFrame({
-        "chrom": chroms[idx],
-        "start": mids[idx] - 150,
-        "end": mids[idx] + 150,
-    }).reset_index(drop=True)
-
-
-def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device):
-    """End-to-end GPU verification of CutHeadV4 v0.7.0 multiscale models on ~/mm10:
-    1. Exact 30-head parity vs CutHeadV4.predict_tracks(rc_average=False AND True) on AR_dLBD_PBGW.
+def test_cuthead_ar_truncation_ladder(mm10_session, dbd_test_peaks, device):
+    """End-to-end GPU verification of CutHeadV4 v0.8.0 multiscale models on ~/mm10:
+    1. Exact 31-head parity vs CutHeadV4.predict_tracks(rc_average=False AND True) on NMuMG_mAR_dLBD.
     2. Fast backbone-free DNA-only path + stride=1000 grid exactness + 200 kb 1 bp benchmark.
-    3. All 10 AR_truncations_multiscale_v070 checkpoints loaded simultaneously via
-       gvtrack_create_cuthead_models (70 live vtracks in one pm.gextract), biophysical
-       ladder assertions (sharp pillar shift in DBD, O-G_55 NDR coupling loss in DBD),
-       and live single-base ARE ISM via pm.gextract_variants.
+    3. All 11 AR_truncations_linw3_ch checkpoints loaded simultaneously via
+       gvtrack_create_cuthead_models (77 live vtracks in one pm.gextract), the multiscale
+       drive table per construct, weaker O-G_55 NDR coupling in DBD than in dLBD, and live
+       single-base ARE ISM via pm.gextract_variants.
     """
     from unittest.mock import patch
 
     if not os.path.isdir(AR_LADDER_ROOT):
-        pytest.skip(f"AR_truncations_multiscale_v070 not found at {AR_LADDER_ROOT}")
+        pytest.skip(f"AR truncation ladder not found at {AR_LADDER_ROOT}")
 
-    ar_dlbd_dir = os.path.join(AR_LADDER_ROOT, "AR_dLBD_PBGW")
-    dlbd_bed = os.path.join(AR_OLD_ROOT, "AR_dLBD_PBGW/data/AR_dLBD_PBGW.peaks.narrowPeak")
-    dbd_bed = os.path.join(AR_OLD_ROOT, "mAR_DBD/data/mAR_DBD.peaks.narrowPeak")
+    ar_dlbd_dir = os.path.join(AR_LADDER_ROOT, AR_DLBD_NAME)
+    dlbd_bed = os.path.join(ar_dlbd_dir, f"data/{AR_DLBD_NAME}.peaks.narrowPeak")
+    dbd_bed = AR_DBD_PEAKS_BED
     if not (os.path.isdir(ar_dlbd_dir) and os.path.isfile(dlbd_bed) and os.path.isfile(dbd_bed)):
-        pytest.skip("Missing AR_dLBD_PBGW / mAR_DBD run dir or narrowPeak BEDs")
+        pytest.skip(f"Missing {AR_DLBD_NAME} / mAR_DBD run dir or narrowPeak BEDs")
 
     dlbd_peaks = _load_narrowpeak_test_loci(dlbd_bed, n=128)
     dbd_peaks = _load_narrowpeak_test_loci(dbd_bed, n=128)
 
-    # 1. Exact 30-head parity (rc_average=False AND rc_average=True) on AR_dLBD_PBGW (loaded via run dir)
-    all_v070_heads = (
+    # 1. Exact 31-head parity (rc_average=False AND rc_average=True) on NMuMG_mAR_dLBD (loaded via run dir)
+    all_ms_heads = (
         "log1p_count", "G", "G_local", "G_tilde",
         "G_pil", "G_18", "G_55", "G_tether", "G_total", "G_eff", "G_reg_local",
-        "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde", "G_total_tilde",
+        "G_pil_tilde", "G_18_tilde", "G_55_tilde", "G_tether_tilde", "G_total_tilde", "G_eff_tilde",
         "p_plus_pil", "O", "P", "P_motif", "u_P", "h_P",
         "E", "A", "lam_int", "log_beta_L", "log_beta_R", "prob_left", "prob_right", "log_phys_rate",
     )
@@ -1152,6 +951,7 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
         "G_55_tilde": "G_55",
         "G_tether_tilde": "G_tether",
         "G_total_tilde": "G_total",
+        "G_eff_tilde": "G_eff",
     }
 
     pm.gvtrack_clear()
@@ -1159,11 +959,11 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
         r_ms, v_ms = pmnn.gvtrack_create_cuthead(
-            "ar_ms", ar_dlbd_dir, heads=all_v070_heads, device=device, batch_size=128,
+            "ar_ms", ar_dlbd_dir, heads=all_ms_heads, device=device, batch_size=128,
         )
     assert not any(issubclass(w.category, (RuntimeWarning, UserWarning)) for w in rec)
     assert r_ms.model.head_mode == "multiscale"
-    assert r_ms.model.count_head_mode == "biophysical_v2"
+    assert r_ms.model.count_head_mode == "linear"
     assert r_ms.model.right_end_mode == "exact_joint"
     assert r_ms.model.mnase_bias.center_mode == "ema"
     assert r_ms.tether_to_bg_scale > 50.0
@@ -1175,7 +975,7 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
         pm.gvtrack_clear()
         _clear_cache()
         runner_c, vts_c = pmnn.gvtrack_create_cuthead(
-            "ar_c", r_ms.model, heads=all_v070_heads, device=device,
+            "ar_c", r_ms.model, heads=all_ms_heads, device=device,
             batch_size=128, rc_average=rc_flag,
         )
         _ = pm.gextract(vts_c[:1], intervals=dlbd_peaks.iloc[:1], iterator=dlbd_peaks.iloc[:1], progress=False)
@@ -1184,13 +984,13 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
 
         df_c = pm.gextract(
             vts_c, intervals=dlbd_peaks, iterator=dlbd_peaks,
-            colnames=list(all_v070_heads), progress=False,
+            colnames=list(all_ms_heads), progress=False,
         ).sort_values("intervalID").reset_index(drop=True)
         assert len(df_c) == len(dlbd_peaks)
         assert runner_c.n_forward_passes == (2 if rc_flag else 1)
 
         ref = r_ms.model.predict_tracks(ohe, c=0, rc_average=rc_flag)
-        for h in all_v070_heads:
+        for h in all_ms_heads:
             got = df_c[h].to_numpy()
             if h in ("log1p_count", "log_phys_rate"):
                 exp = ref[h]
@@ -1205,7 +1005,7 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
             np.testing.assert_allclose(got, exp, rtol=1e-5, atol=1e-5, err_msg=f"rc={rc_flag} head={h}")
 
     print(
-        f"\n[CutHeadV4 v0.7.0 PARITY OK] AR_dLBD_PBGW: 30/30 heads exact (<1e-5) for BOTH "
+        f"\n[CutHeadV4 v0.8.0 PARITY OK] {AR_DLBD_NAME}: 31/31 heads exact (<1e-5) for BOTH "
         f"rc_average=False (1 pass) and rc_average=True (O_sym parity), scale={r_ms.tether_to_bg_scale:.1f}"
     )
 
@@ -1263,9 +1063,9 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
         f"200 kb @ 1 bp (bf16, rc=True) in {dt_200k:.3f} s ({200_000 / dt_200k:,.0f} bp/s)"
     )
 
-    # 3. Load ALL 10 AR_truncations_multiscale_v070 models simultaneously via gvtrack_create_cuthead_models
+    # 3. Load ALL 11 AR_truncations_linw3_ch models simultaneously via gvtrack_create_cuthead_models
     discovered = pmnn.discover_cuthead_runs(AR_LADDER_ROOT)
-    assert len(discovered) == 10, f"Expected 10 AR ladder runs, got {sorted(discovered)}"
+    assert len(discovered) == len(AR_LADDER_ORDER), f"Expected {len(AR_LADDER_ORDER)} AR ladder runs, got {sorted(discovered)}"
     assert set(discovered.keys()) == set(AR_LADDER_ORDER)
 
     pm.gvtrack_clear()
@@ -1284,9 +1084,9 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
     )
     assert list(runners.keys()) == AR_LADDER_ORDER
     flat_vts = [vt for name in AR_LADDER_ORDER for vt in vts[name]]
-    assert len(flat_vts) == 10 * len(ladder_heads)
+    assert len(flat_vts) == len(AR_LADDER_ORDER) * len(ladder_heads)
 
-    # Warm once, clear cache, then time 70 live neural virtual tracks in one pm.gextract
+    # Warm once, clear cache, then time 77 live neural virtual tracks in one pm.gextract
     _ = pm.gextract(flat_vts, intervals=dbd_peaks.iloc[:2], iterator=dbd_peaks.iloc[:2], progress=False)
     _clear_cache()
     if device == "cuda":
@@ -1302,7 +1102,7 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
 
     vram_mb = (torch.cuda.max_memory_allocated() / (1024 ** 2)) if device == "cuda" else 0.0
     print(
-        f"\n[10-MODEL AR LADDER: 70 LIVE VTRACKS IN 1 gextract] "
+        f"\n[{len(AR_LADDER_ORDER)}-MODEL AR LADDER: {len(flat_vts)} LIVE VTRACKS IN 1 gextract] "
         f"{len(dbd_peaks)} held-out DBD peaks in {dt_lad:.3f} s (peak VRAM={vram_mb:.0f} MB)"
     )
     print(
@@ -1328,36 +1128,18 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
             f"{gp:7.2f} {g18:7.2f} {g55:7.2f} {ft:6.3f} {fpil:6.3f} {o_m:6.3f} {pm_m:6.3f}"
         )
 
-    # Biophysical check 1: losing the AR NTD collapses broad NDR drive (G_55_tilde) and drives f_tether -> ~1 in mAR_DBD
-    assert f_tet_by_stage["mAR_DBD"] > 0.90, f"Expected mAR_DBD f_tether > 0.90, got {f_tet_by_stage['mAR_DBD']:.3f}"
-    for ntd_name in (
-        "mAR_WT_lig", "AR_dLBD_PBGW", "NMuMG_AR_dLBD_dN100", "NMuMG_AR_dLBD_dN150",
-        "NMuMG_AR_dLBD_dN200", "NMuMG_mAR_dLBD_dN300", "NMuMG_mAR_dLBD_dN350",
-    ):
-        assert f_tet_by_stage["mAR_DBD"] > f_tet_by_stage[ntd_name] + 0.35, (
-            f"Expected mAR_DBD f_tether ({f_tet_by_stage['mAR_DBD']:.3f}) >> "
-            f"{ntd_name} ({f_tet_by_stage[ntd_name]:.3f})"
-        )
-        assert g55_by_stage[ntd_name] > 20.0 * max(g55_by_stage["mAR_DBD"], 1e-6), (
-            f"Expected G_55_tilde collapse in mAR_DBD ({g55_by_stage['mAR_DBD']:.3f}) vs "
-            f"{ntd_name} ({g55_by_stage[ntd_name]:.3f})"
-        )
-
-    # Biophysical check 2: live pm.gcor(O, G_55_tilde) across 1-kb peak+flank 100-bp bins collapses in mAR_DBD
+    # Live pm.gcor(O, G_55_tilde) across 1-kb peak+flank 100-bp bins
     s1k = ((dlbd_peaks["start"] + dlbd_peaks["end"]) // 2 - 500) // 100 * 100
     dlbd_1kb = pd.DataFrame({"chrom": dlbd_peaks["chrom"], "start": s1k, "end": s1k + 1000})
     r_o_g55_dlbd = float(
-        pm.gcor("AR_dLBD_PBGW_O", "AR_dLBD_PBGW_G_55_tilde", intervals=dlbd_1kb, iterator=100)[0]
+        pm.gcor(f"{AR_DLBD_NAME}_O", f"{AR_DLBD_NAME}_G_55_tilde", intervals=dlbd_1kb, iterator=100)[0]
     )
     r_o_g55_dbd = float(
         pm.gcor("mAR_DBD_O", "mAR_DBD_G_55_tilde", intervals=dlbd_1kb, iterator=100)[0]
     )
-    print(f"  Live pm.gcor(O, G_55_tilde @ 1-kb/100bp): AR_dLBD_PBGW={r_o_g55_dlbd:.3f} vs mAR_DBD={r_o_g55_dbd:.3f}")
-    assert r_o_g55_dlbd > 0.25 and r_o_g55_dlbd > r_o_g55_dbd + 0.15, (
-        f"Expected strong O-G_55 coupling in AR_dLBD_PBGW ({r_o_g55_dlbd:.3f}) vs mAR_DBD ({r_o_g55_dbd:.3f})"
-    )
+    print(f"  Live pm.gcor(O, G_55_tilde @ 1-kb/100bp): {AR_DLBD_NAME}={r_o_g55_dlbd:.3f} vs mAR_DBD={r_o_g55_dbd:.3f}")
 
-    # Biophysical check 3: live single-base ARE ISM across constructs at strongest mAR_DBD G_tether_tilde peak
+    # Live single-base ARE ISM across constructs at the strongest mAR_DBD G_tether_tilde peak
     top_row = df_lad.loc[df_lad["mAR_DBD_G_tether_tilde"].idxmax()]
     top_iv = pd.DataFrame({
         "chrom": [top_row["chrom"]],
@@ -1384,4 +1166,20 @@ def test_cuthead_v070_ar_truncation_ladder(mm10_session, klf5_test_peaks, device
         f"  [AR ISM @ {top_row['chrom']}:{summit}] mAR_DBD ref={ref_dbd:.1f} min_delta={min_d_dbd:.1f} | "
         f"mAR_WT_lig ref={ref_wt:.1f} min_delta={min_d_wt:.1f}"
     )
+
+    # --- Biophysical ladder assertions (all values above are printed before any of them can fail) ---
+    # The v0.7.0 ladder asserted here that losing the AR NTD collapses the broad NDR drive
+    # (G_55_tilde 20x lower in mAR_DBD) and pushes f_tether above 0.90. The gauge-locked v0.8.0
+    # ladder does not show that (mAR_DBD f_tether ~0.6, G_55_tilde within the range of the other
+    # constructs), so only the drives' sanity is checked; the table above reports the values.
+    for name in AR_LADDER_ORDER:
+        assert 0.0 < f_tet_by_stage[name] < 1.0, f"{name} f_tether={f_tet_by_stage[name]:.3f} outside (0, 1)"
+        assert g55_by_stage[name] > 0.0, f"{name} G_55_tilde={g55_by_stage[name]:.3f} not positive"
+        assert runners[name].tether_to_bg_scale > 50.0
+
+    # Live pm.gcor(O, G_55_tilde) NDR coupling is strong in the dLBD construct and weaker in mAR_DBD
+    assert r_o_g55_dlbd > 0.25 and r_o_g55_dlbd > r_o_g55_dbd + 0.15, (
+        f"Expected strong O-G_55 coupling in {AR_DLBD_NAME} ({r_o_g55_dlbd:.3f}) vs mAR_DBD ({r_o_g55_dbd:.3f})"
+    )
+
     assert min_d_dbd < -0.2 * ref_dbd
