@@ -121,18 +121,17 @@ def run_suite(*, unit_only: bool = False) -> int:
             pm.CONFIG["multitasking"] = False
             pm.CONFIG["max_data_size"] = 50_000_000
             pmnn.invalidate_chrom_size_cache()
-            peaks = t_mm10._load_klf5_test_peaks()
+            peaks = t_mm10._load_dbd_test_peaks()
 
             mm10_tests = [
-                t_mm10.test_cuthead_v43_exact_parity_and_shared_cache,
-                t_mm10.test_cuthead_v43_live_biological_correlation_and_verbs,
-                t_mm10.test_cuthead_v43_tiled_vs_window_parity_and_benchmark,
-                t_mm10.test_cuthead_v43_gextract_variants_ism,
-                t_mm10.test_cuthead_multicond_and_cherimoya,
-                t_mm10.test_cuthead_v43_stitched_parity_and_1mb_benchmark,
-                t_mm10.test_cuthead_v43_stitched_chunk_invariance_and_variants,
-                t_mm10.test_cuthead_exact_ema_ar_dlbd,
-                t_mm10.test_cuthead_v070_ar_truncation_ladder,
+                t_mm10.test_cuthead_exact_parity_and_shared_cache,
+                t_mm10.test_cuthead_live_biological_correlation_and_verbs,
+                t_mm10.test_cuthead_grid_vs_window_parity_and_benchmark,
+                t_mm10.test_cuthead_gextract_variants_ism,
+                t_mm10.test_cherimoya_shared_pass,
+                t_mm10.test_cuthead_stitched_parity_and_1mb_benchmark,
+                t_mm10.test_cuthead_stitched_chunk_invariance_and_variants,
+                t_mm10.test_cuthead_ar_truncation_ladder,
             ]
 
             for fn in mm10_tests:
