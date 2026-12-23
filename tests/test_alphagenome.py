@@ -14,8 +14,10 @@ import torch.nn as nn
 
 import pymisha_nn as pmnn
 from pymisha_nn.alphagenome import (
+    ALPHAGENOME_PAIR_BIN_SIZE,
     AlphaGenomeRunner,
     build_alphagenome_catalog,
+    build_alphagenome_contact_maps_catalog,
     gvtrack_create_alphagenome,
 )
 
@@ -73,6 +75,23 @@ class _FakeSpliceUsageHead(nn.Module):
         return {"logits": preds, "predictions": preds}
 
 
+class _FakeContactMapsHead(nn.Module):
+    def __init__(self, num_tracks: int = 4) -> None:
+        super().__init__()
+        self.num_tracks = num_tracks
+
+    def forward(self, pair_embeddings, organism_index, channels_last=True):
+        # pair_embeddings: (B, S, S, D)
+        B, S1, S2, _ = pair_embeddings.shape
+        base = pair_embeddings[..., 0].float()  # (B, S, S)
+        org_shift = organism_index.float().view(B, 1, 1, 1) * 2.0
+        ch = torch.arange(self.num_tracks, device=pair_embeddings.device, dtype=torch.float32).view(1, 1, 1, -1) * 0.1
+        out = base.unsqueeze(-1).expand(B, S1, S2, self.num_tracks) + ch + org_shift
+        if not channels_last:
+            return out.permute(0, 3, 1, 2).contiguous()
+        return out
+
+
 class FakeAlphaGenome(nn.Module):
     """Lightweight deterministic AlphaGenome stand-in matching alphagenome_pytorch's API."""
 
@@ -92,6 +111,47 @@ class FakeAlphaGenome(nn.Module):
         )
         self.splice_sites_classification_head = _FakeSpliceClassHead()
         self.splice_sites_usage_head = _FakeSpliceUsageHead()
+        self.contact_maps_head = _FakeContactMapsHead(num_tracks=4)
+
+    def encode(
+        self,
+        dna_sequence: torch.Tensor,
+        organism_index: torch.Tensor,
+        *,
+        resolutions: tuple[int, ...] | None = None,
+        channels_last: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        B, S, C = dna_sequence.shape
+        assert C == 4
+        need_1bp = resolutions is None or 1 in resolutions
+        self.trunk_calls.append(
+            {
+                "shape": (B, S, C),
+                "organism": organism_index.detach().cpu().tolist(),
+                "resolutions": resolutions,
+                "need_1bp": need_1bp,
+            }
+        )
+        gc = dna_sequence[:, :, 1] + dna_sequence[:, :, 2]
+        a_only = dna_sequence[:, :, 0]
+        t_only = dna_sequence[:, :, 3]
+        e1_stranded = torch.stack([a_only, t_only, gc, gc], dim=1)
+        e128_stranded = e1_stranded.view(B, 4, S // 128, 128).mean(dim=-1)
+        # Pair embedding at 2048 bp bins: symmetric outer product of bin-wise (A + 0.25*G+C)
+        s_pair = S // 2048
+        a_2k = a_only.view(B, s_pair, 2048).mean(dim=-1)
+        gc_2k = gc.view(B, s_pair, 2048).mean(dim=-1)
+        sig = a_2k + 0.25 * gc_2k  # (B, s_pair)
+        pair_mat = 0.5 * (sig.unsqueeze(2) + sig.unsqueeze(1)) + (sig.unsqueeze(2) * sig.unsqueeze(1))
+        epair = pair_mat.unsqueeze(-1).expand(B, s_pair, s_pair, 8).contiguous()
+
+        out: dict[str, torch.Tensor] = {
+            "embeddings_128bp": e128_stranded.transpose(1, 2).contiguous() if channels_last else e128_stranded,
+            "embeddings_pair": epair,
+        }
+        if need_1bp:
+            out["embeddings_1bp"] = e1_stranded.transpose(1, 2).contiguous() if channels_last else e1_stranded
+        return out
 
     def forward(
         self,
@@ -104,34 +164,9 @@ class FakeAlphaGenome(nn.Module):
         **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         assert embeddings_only is True
-        B, S, C = dna_sequence.shape
-        assert C == 4
-        need_1bp = resolutions is None or 1 in resolutions
-        self.trunk_calls.append(
-            {
-                "shape": (B, S, C),
-                "organism": organism_index.detach().cpu().tolist(),
-                "resolutions": resolutions,
-                "need_1bp": need_1bp,
-            }
-        )
-        # Channel 0: G+C content (RC-invariant); Channel 1: A - T (flips sign under RC)
-        gc = dna_sequence[:, :, 1] + dna_sequence[:, :, 2]  # (B, S)
-        a_only = dna_sequence[:, :, 0]  # A -> T under RC
-        t_only = dna_sequence[:, :, 3]  # T -> A under RC
-        e1 = torch.stack([gc, a_only, t_only, gc * 0.5], dim=1)  # (B, 4, S) NCL
-        e128 = e1.view(B, 4, S // 128, 128).mean(dim=-1)  # (B, 4, S//128) NCL
-        # Make channel 0 = G+C, channel 1 = A (and on RC, A becomes T so pair swap checks out)
-        # Actually to make + strand = A and - strand = T swap exactly under RC:
-        # On forward: ch0(even) uses e[:,0]=A, ch1(odd) uses e[:,1]=T!
-        e1_stranded = torch.stack([a_only, t_only, gc, gc], dim=1)
-        e128_stranded = e1_stranded.view(B, 4, S // 128, 128).mean(dim=-1)
-        out: dict[str, torch.Tensor] = {
-            "embeddings_128bp": e128_stranded.transpose(1, 2).contiguous() if channels_last else e128_stranded
-        }
-        if need_1bp:
-            out["embeddings_1bp"] = e1_stranded.transpose(1, 2).contiguous() if channels_last else e1_stranded
-        return out
+        enc = self.encode(dna_sequence, organism_index, resolutions=resolutions, channels_last=channels_last)
+        enc.pop("embeddings_pair", None)
+        return enc
 
 
 def _write_fake_metadata(path: Path, organism: str = "mouse") -> Path:
@@ -163,6 +198,11 @@ def _write_fake_metadata(path: Path, organism: str = "mouse") -> Path:
         {"track_index": 1, "track_name": "usage_CL:1", "output_type": "splice_site_usage", "organism": organism, "strand": "-", "biosample_name": "T-cell"},
         {"track_index": 2, "track_name": "padding", "output_type": "splice_site_usage", "organism": organism, "strand": "."},
         {"track_index": 3, "track_name": "padding", "output_type": "splice_site_usage", "organism": organism, "strand": "."},
+        # contact_maps: 3 real (2 sharing biosample+assay to verify disambiguation) + 1 Padding
+        {"track_index": 0, "track_name": "4dn:4DNFI0001", "output_type": "contact_maps", "organism": organism, "strand": ".", "ontology_curie": "EFO:1", "biosample_name": "ES-E14", "assay_title": "Micro-C"},
+        {"track_index": 1, "track_name": "4dn:4DNFI0002", "output_type": "contact_maps", "organism": organism, "strand": ".", "ontology_curie": "EFO:1", "biosample_name": "ES-E14", "assay_title": "Micro-C"},
+        {"track_index": 2, "track_name": "4dn:4DNFI0003", "output_type": "contact_maps", "organism": organism, "strand": ".", "ontology_curie": "EFO:2", "biosample_name": "HCT116", "assay_title": "in situ Hi-C"},
+        {"track_index": 3, "track_name": "Padding", "output_type": "contact_maps", "organism": organism, "strand": "."},
     ]
     pd.DataFrame(rows).to_csv(path, sep="\t", index=False)
     return path
@@ -353,3 +393,67 @@ def test_pymisha_gextract_and_edits_end_to_end(tmp_path: Path) -> None:
         gvtrack_create_alphagenome("ag_ed", runner, heads="dnase:0", edits=ko)
         df_ed = pm.gextract(["ag_dnase_0", "ag_ed"], intervals=pm.gintervals("chr1", 3584, 3840), iterator=256)
         assert float(df_ed["ag_ed"].iloc[0] - df_ed["ag_dnase_0"].iloc[0]) > 0.5
+
+
+def test_contact_maps_catalog_pair_cache_and_rc_average(tmp_path: Path) -> None:
+    meta_m = _write_fake_metadata(tmp_path / "track_metadata_mouse.tsv", "mouse")
+    _write_fake_metadata(tmp_path / "track_metadata_human.tsv", "human")
+    cm_cat, cm_map = build_alphagenome_contact_maps_catalog(organism="mouse", metadata_path=meta_m)
+
+    assert "contact_maps:3" not in cm_map  # Padding stripped
+    assert cm_map["contact_maps:mean"]["aggregate_indices"] == (0, 1, 2)
+    assert "(4DNFI0001)" in cm_map["contact_maps:0"]["label"]
+    assert "(4DNFI0002)" in cm_map["contact_maps:1"]["label"]
+    assert cm_map["contact_maps:2"]["label"] == "HCT116 — in situ Hi-C"
+    assert len(cm_cat) == 4
+
+    fake = FakeAlphaGenome()
+    runner = AlphaGenomeRunner(
+        fake,
+        organism="mouse",
+        in_window=8192,
+        out_span=4096,
+        resolution=1,
+        metadata_path=meta_m,
+        device="cpu",
+        amp_dtype=None,
+    )
+    assert runner.supports_contact_maps is True
+    assert len(runner.search_contact_maps("hct116")) == 1
+
+    # Window 1: 1D forward pass populates pair cache -> subsequent Hi-C costs 0 extra trunk passes!
+    x1 = np.zeros((1, 4, 8192), dtype=np.float32)
+    x1[:, 0, :2048] = 1.0  # bin 0: A
+    x1[:, 1, 2048:4096] = 1.0  # bin 1: C
+    x1[:, 3, 4096:] = 1.0  # bins 2-3: T
+
+    _ = runner.predict_windows(x1, ["dnase:0"])
+    assert len(fake.trunk_calls) == 1
+    cm1 = runner.predict_contact_maps(x1, ["contact_maps:0", "contact_maps:mean"])
+    assert len(fake.trunk_calls) == 1, "Hi-C should hit pair cache warmed by 1D forward pass!"
+    assert cm1["contact_maps:0"].shape == (1, 4, 4)
+    assert np.allclose(cm1["contact_maps:0"][0], cm1["contact_maps:0"][0].T)
+    # Mean across channels 0, 1, 2 (biases 0.0, 0.1, 0.2) == ch0 + 0.1
+    assert np.allclose(cm1["contact_maps:mean"], cm1["contact_maps:0"] + 0.1, atol=1e-5)
+
+    # Window 2: Cold Hi-C skips 1bp decoder (resolutions==(128,)) AND warms 128bp cache for 1D ChIP!
+    x2 = np.zeros((1, 4, 8192), dtype=np.float32)
+    x2[:, 0, :4096] = 1.0
+    x2[:, 3, 4096:] = 1.0
+    _ = runner.predict_contact_maps(x2, ["contact_maps:0"])
+    assert len(fake.trunk_calls) == 2
+    assert fake.trunk_calls[-1]["resolutions"] == (128,)
+    _ = runner.predict_windows(x2, ["chip_tf:0"])
+    assert len(fake.trunk_calls) == 2, "128bp 1D query should hit cache warmed by Hi-C!"
+
+    # RC averaging flips both spatial axes of the reverse-complement matrix.
+    fwd = runner.predict_contact_maps(x1, ["contact_maps:0"], rc_average=False)["contact_maps:0"]
+    x1_rc = x1[:, ::-1, ::-1].copy()
+    rev = runner.predict_contact_maps(x1_rc, ["contact_maps:0"], rc_average=False)["contact_maps:0"]
+    rc_avg = runner.predict_contact_maps(x1, ["contact_maps:0"], rc_average=True)["contact_maps:0"]
+    assert np.allclose(rc_avg, 0.5 * (fwd + rev[:, ::-1, ::-1]), atol=1e-5)
+
+    # Weight-sharing _with_config preserves contact_maps support across organism switches.
+    r_hum = runner._with_config(organism="human", metadata_path=tmp_path / "track_metadata_human.tsv")
+    assert r_hum.supports_contact_maps is True
+    assert r_hum.model is runner.model

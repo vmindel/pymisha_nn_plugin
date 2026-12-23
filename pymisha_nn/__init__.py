@@ -12,7 +12,9 @@ from .adapters import (
     gvtrack_create_model,
 )
 from .alphagenome import (
+    ALPHAGENOME_PAIR_BIN_SIZE,
     AlphaGenomeRunner,
+    build_alphagenome_contact_maps_catalog,
     gvtrack_create_alphagenome,
     resolve_alphagenome_metadata_path,
     resolve_alphagenome_weights_path,

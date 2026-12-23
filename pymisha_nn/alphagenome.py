@@ -63,7 +63,9 @@ _MODALITY_LABELS = {
     "procap": "PRO-cap",
     "splice_sites": "Splice Sites",
     "splice_site_usage": "Splice Usage",
+    "contact_maps": "Hi-C / Micro-C",
 }
+ALPHAGENOME_PAIR_BIN_SIZE = 2048
 
 _ORGANISM_TO_IDX = {
     "human": 0,
@@ -517,6 +519,120 @@ def build_alphagenome_catalog(
     return catalog, head_map, rc_swap_pairs
 
 
+def build_alphagenome_contact_maps_catalog(
+    *,
+    organism: int | str,
+    metadata_path: str | os.PathLike[str] | None = None,
+    model: Any | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Build the 2D ``contact_maps`` (Hi-C / Micro-C) catalog for an organism.
+
+    Returns ``(catalog_list, head_map)`` where each entry has ``native_resolution=2048``.
+    """
+    org_idx, org_name = normalize_alphagenome_organism(organism)
+    raw_items: list[dict[str, Any]] = []
+
+    if metadata_path is not None:
+        df = _read_metadata_df(metadata_path)
+        if "organism" in df.columns:
+            org_col = df["organism"].astype(str).str.strip().str.lower()
+            want_vals = {str(org_idx), org_name, "homo_sapiens" if org_idx == 0 else "mus_musculus"}
+            if org_col.isin(want_vals).any():
+                df = df[org_col.isin(want_vals)]
+        ot_col = "output_type" if "output_type" in df.columns else "output_name"
+        if ot_col in df.columns:
+            sub = df[df[ot_col].astype(str).str.strip().str.lower() == "contact_maps"]
+            for row in sub.to_dict(orient="records"):
+                tname = _clean_str(row.get("track_name"))
+                if not tname or tname.lower() == "padding":
+                    continue
+                ti = int(row["track_index"])
+                bio = _clean_str(row.get("biosample_name"))
+                assay = _clean_str(row.get("assay_title"))
+                base_lbl = f"{bio} — {assay}" if (bio and assay) else (bio or assay or tname or f"ch{ti}")
+                raw_items.append(
+                    {
+                        "name": f"contact_maps:{ti}",
+                        "modality": "contact_maps",
+                        "group": "contact_maps",
+                        "track_index": ti,
+                        "track_name": tname,
+                        "label": base_lbl,
+                        "description": _make_track_description(row, "contact_maps", ti),
+                        "biosample_name": bio,
+                        "biosample_type": _clean_str(row.get("biosample_type")),
+                        "biosample_life_stage": _clean_str(row.get("biosample_life_stage")),
+                        "ontology_curie": _clean_str(row.get("ontology_curie")),
+                        "assay_title": assay,
+                        "strand": ".",
+                        "native_resolution": ALPHAGENOME_PAIR_BIN_SIZE,
+                        "is_aggregate": False,
+                        "aggregate_indices": None,
+                    }
+                )
+    elif model is not None and getattr(model, "contact_maps_head", None) is not None:
+        n_ch = int(getattr(model.contact_maps_head, "num_tracks", 0))
+        for ti in range(n_ch):
+            raw_items.append(
+                {
+                    "name": f"contact_maps:{ti}",
+                    "modality": "contact_maps",
+                    "group": "contact_maps",
+                    "track_index": ti,
+                    "track_name": f"contact_maps_{ti}",
+                    "label": f"Contact Map #{ti}",
+                    "description": f"Hi-C / Micro-C contact map channel {ti} ({org_name})",
+                    "biosample_name": "",
+                    "biosample_type": "",
+                    "biosample_life_stage": "",
+                    "ontology_curie": "",
+                    "assay_title": "Hi-C",
+                    "strand": ".",
+                    "native_resolution": ALPHAGENOME_PAIR_BIN_SIZE,
+                    "is_aggregate": False,
+                    "aggregate_indices": None,
+                }
+            )
+
+    # Disambiguate duplicate biosample+assay labels (e.g. multiple H1-hESC / B-cell replicates).
+    lbl_counts: dict[str, int] = {}
+    for it in raw_items:
+        lbl_counts[it["label"]] = lbl_counts.get(it["label"], 0) + 1
+    for it in raw_items:
+        if lbl_counts.get(it["label"], 0) > 1:
+            short_id = it["track_name"].split(":")[-1]
+            if short_id and short_id not in it["label"]:
+                it["label"] = f"{it['label']} ({short_id})"
+
+    catalog: list[dict[str, Any]] = []
+    if raw_items:
+        idxs = tuple(int(it["track_index"]) for it in raw_items)
+        catalog.append(
+            {
+                "name": "contact_maps:mean",
+                "modality": "contact_maps",
+                "group": "contact_maps",
+                "track_index": None,
+                "track_name": "contact_maps_mean",
+                "label": f"Hi-C / Micro-C mean ({len(idxs)} {org_name} tracks)",
+                "description": f"Mean across all {len(idxs)} non-padding {org_name} contact map tracks",
+                "biosample_name": f"all {org_name} contact maps",
+                "biosample_type": "aggregate",
+                "biosample_life_stage": "",
+                "ontology_curie": "",
+                "assay_title": "Hi-C / Micro-C",
+                "strand": ".",
+                "native_resolution": ALPHAGENOME_PAIR_BIN_SIZE,
+                "is_aggregate": True,
+                "aggregate_indices": idxs,
+            }
+        )
+        catalog.extend(raw_items)
+
+    head_map = {item["name"]: item for item in catalog}
+    return catalog, head_map
+
+
 def _default_recommended_heads(catalog: Sequence[dict[str, Any]], resolution: int) -> list[str]:
     avail = {
         h["name"]: h
@@ -576,7 +692,7 @@ def _pack_window_keys(x_t: torch.Tensor) -> tuple[list[bytes], list[bool]]:
 
 
 class _CroppedEmbeddingCache:
-    """Two-tier CPU LRU cache for cropped AlphaGenome trunk embeddings (1 bp & 128 bp).
+    """Three-tier CPU LRU cache for AlphaGenome trunk embeddings (1 bp, 128 bp, and 2048 bp pair).
 
     Keeps a separate side-slot for all-N windows (used by pymisha's ``model_geometry``
     probe whenever ``track_names`` grows) so geometry probes never evict real WT/Edited
@@ -588,15 +704,22 @@ class _CroppedEmbeddingCache:
         max_1bp: int = 8,
         max_128bp: int = 32,
         max_bytes_1bp: int = 1024 * 1024 * 1024,
+        max_pair: int = 16,
+        max_bytes_pair: int = 512 * 1024 * 1024,
     ) -> None:
         self.max_1bp = max(0, int(max_1bp))
         self.max_128bp = max(0, int(max_128bp))
         self.max_bytes_1bp = max(0, int(max_bytes_1bp))
+        self.max_pair = max(0, int(max_pair))
+        self.max_bytes_pair = max(0, int(max_bytes_pair))
         self._bytes_1bp = 0
+        self._bytes_pair = 0
         self._c1: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._c128: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
+        self._cpair: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._all_n_1: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
         self._all_n_128: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
+        self._all_n_pair: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
 
     def get(
         self,
@@ -620,6 +743,49 @@ class _CroppedEmbeddingCache:
         c128.move_to_end(key)
         return None, e128
 
+    def get_pair(
+        self,
+        pair_key: tuple[Any, ...],
+        *,
+        is_all_n: bool = False,
+    ) -> torch.Tensor | None:
+        cp = self._all_n_pair if is_all_n else self._cpair
+        ep = cp.get(pair_key)
+        if ep is not None:
+            cp.move_to_end(pair_key)
+        return ep
+
+    def put_pair(
+        self,
+        pair_key: tuple[Any, ...],
+        epair: torch.Tensor | None,
+        *,
+        is_all_n: bool = False,
+    ) -> None:
+        if epair is None:
+            return
+        if is_all_n:
+            self._all_n_pair[pair_key] = epair
+            self._all_n_pair.move_to_end(pair_key)
+            while len(self._all_n_pair) > 2:
+                self._all_n_pair.popitem(last=False)
+            return
+        if self.max_pair <= 0:
+            return
+        prev = self._cpair.pop(pair_key, None)
+        if prev is not None:
+            self._bytes_pair -= prev.numel() * prev.element_size()
+        self._cpair[pair_key] = epair
+        self._cpair.move_to_end(pair_key)
+        self._bytes_pair += epair.numel() * epair.element_size()
+        while len(self._cpair) > 1 and (
+            len(self._cpair) > self.max_pair
+            or (self.max_bytes_pair > 0 and self._bytes_pair > self.max_bytes_pair)
+        ):
+            _, old = self._cpair.popitem(last=False)
+            self._bytes_pair -= old.numel() * old.element_size()
+        self._bytes_pair = max(0, self._bytes_pair)
+
     def put(
         self,
         key: tuple[Any, ...],
@@ -627,7 +793,11 @@ class _CroppedEmbeddingCache:
         e128: torch.Tensor,
         *,
         is_all_n: bool = False,
+        pair_key: tuple[Any, ...] | None = None,
+        epair: torch.Tensor | None = None,
     ) -> None:
+        if epair is not None and pair_key is not None:
+            self.put_pair(pair_key, epair, is_all_n=is_all_n)
         if is_all_n:
             self._all_n_128[key] = e128
             self._all_n_128.move_to_end(key)
@@ -662,9 +832,12 @@ class _CroppedEmbeddingCache:
     def clear(self) -> None:
         self._c1.clear()
         self._c128.clear()
+        self._cpair.clear()
         self._all_n_1.clear()
         self._all_n_128.clear()
+        self._all_n_pair.clear()
         self._bytes_1bp = 0
+        self._bytes_pair = 0
 
 
 class AlphaGenomeRunner(ModelRunner):
@@ -813,6 +986,11 @@ class AlphaGenomeRunner(ModelRunner):
             metadata_path=resolved_meta,
             model=model,
         )
+        cm_catalog, cm_map = build_alphagenome_contact_maps_catalog(
+            organism=org_idx,
+            metadata_path=resolved_meta,
+            model=model,
+        )
 
         super().__init__(
             in_window=in_w,
@@ -842,6 +1020,8 @@ class AlphaGenomeRunner(ModelRunner):
         self._c128_end = (margin + out_s) // 128
         self.catalog = catalog
         self._head_map = head_map
+        self.contact_maps_catalog = cm_catalog
+        self._contact_maps_map = cm_map
         self.recommended_heads = _default_recommended_heads(catalog, res)
         self._emb_cache = _CroppedEmbeddingCache(
             max_1bp=emb_cache_1bp,
@@ -901,6 +1081,7 @@ class AlphaGenomeRunner(ModelRunner):
         if org_idx == self.organism_index and metadata_path is None:
             resolved_meta = self.metadata_path
             catalog, head_map, rc_swaps = self.catalog, self._head_map, self.rc_swap_pairs
+            cm_catalog, cm_map = self.contact_maps_catalog, self._contact_maps_map
         else:
             resolved_meta = resolve_alphagenome_metadata_path(
                 org_name,
@@ -908,6 +1089,11 @@ class AlphaGenomeRunner(ModelRunner):
                 weights_path=self.checkpoint_path,
             )
             catalog, head_map, rc_swaps = build_alphagenome_catalog(
+                organism=org_idx,
+                metadata_path=resolved_meta,
+                model=self.model,
+            )
+            cm_catalog, cm_map = build_alphagenome_contact_maps_catalog(
                 organism=org_idx,
                 metadata_path=resolved_meta,
                 model=self.model,
@@ -959,6 +1145,8 @@ class AlphaGenomeRunner(ModelRunner):
         view._c128_end = (margin + out_s) // 128
         view.catalog = catalog
         view._head_map = head_map
+        view.contact_maps_catalog = cm_catalog
+        view._contact_maps_map = cm_map
         view.recommended_heads = _default_recommended_heads(catalog, res)
         # Share CPU embedding cache (keys include organism, in_window, out_span, amp).
         view._emb_cache = self._emb_cache
@@ -1017,6 +1205,65 @@ class AlphaGenomeRunner(ModelRunner):
                 break
         return out
 
+    @property
+    def supports_contact_maps(self) -> bool:
+        return bool(
+            self.contact_maps_catalog
+            and getattr(self.model, "contact_maps_head", None) is not None
+        )
+
+    def validate_contact_map(self, head: str) -> dict[str, Any]:
+        """Validate a 2D contact-map head name (e.g. ``'contact_maps:0'``, ``'contact_maps:mean'``)."""
+        spec = self._contact_maps_map.get(head)
+        if spec is None:
+            raise ValueError(
+                f"Unknown AlphaGenome contact map head {head!r} for organism={self.organism!r}. "
+                "Use runner.search_contact_maps(...) or format 'contact_maps:<index>' / 'contact_maps:mean'."
+            )
+        if getattr(self.model, "contact_maps_head", None) is None:
+            raise ValueError("Underlying AlphaGenome model does not expose a contact_maps_head.")
+        return spec
+
+    def search_contact_maps(
+        self,
+        query: str = "",
+        *,
+        limit: int | None = 50,
+    ) -> list[dict[str, Any]]:
+        """Search available 2D Hi-C / Micro-C contact-map tracks by substring."""
+        q_tokens = [tok for tok in str(query or "").strip().lower().split() if tok]
+        out: list[dict[str, Any]] = []
+        for item in self.contact_maps_catalog:
+            if q_tokens:
+                hay = " ".join(
+                    (
+                        item["name"],
+                        item["label"],
+                        item["biosample_name"],
+                        item["assay_title"],
+                        item["ontology_curie"],
+                        item["track_name"],
+                    )
+                ).lower()
+                if not all(tok in hay for tok in q_tokens):
+                    continue
+            out.append(item)
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def _encode_trunk(self, x_nlc: torch.Tensor, org_t: torch.Tensor, resolutions: tuple[int, ...]) -> dict[str, torch.Tensor]:
+        """Run trunk encoder + transformer (+ decoder if 1bp requested), returning embeddings dict."""
+        if hasattr(self.model, "encode"):
+            return self.model.encode(x_nlc, org_t, resolutions=resolutions, channels_last=False)
+        return self.model(
+            x_nlc,
+            org_t,
+            embeddings_only=True,
+            resolutions=resolutions,
+            channels_last=False,
+        )
+
     def _get_cropped_embeddings(
         self,
         x_t: torch.Tensor,
@@ -1028,6 +1275,7 @@ class AlphaGenomeRunner(ModelRunner):
         use_cache = (self._emb_cache.max_128bp > 0) and (not need_1bp or self._emb_cache.max_1bp > 0)
         amp_tag = str(self.amp_dtype)
         keys: list[tuple[Any, ...]] = []
+        pair_keys: list[tuple[Any, ...]] = []
         all_n_flags: list[bool] = [False] * B
         cached_e1: list[torch.Tensor | None] = [None] * B
         cached_e128: list[torch.Tensor | None] = [None] * B
@@ -1037,7 +1285,9 @@ class AlphaGenomeRunner(ModelRunner):
             digests, all_n_flags = _pack_window_keys(x_t)
             for i in range(B):
                 k = (digests[i], self.organism_index, self.in_window, self.out_span, amp_tag)
+                pk = (digests[i], self.organism_index, self.in_window, amp_tag)
                 keys.append(k)
+                pair_keys.append(pk)
                 e1_h, e128_h = self._emb_cache.get(k, need_1bp=need_1bp, is_all_n=all_n_flags[i])
                 if e128_h is not None and (not need_1bp or e1_h is not None):
                     cached_e1[i] = e1_h
@@ -1055,13 +1305,7 @@ class AlphaGenomeRunner(ModelRunner):
             org_t = torch.full((x_nlc.shape[0],), self.organism_index, dtype=torch.long, device=self.device)
             resolutions = (1, 128) if need_1bp else (128,)
             with torch.inference_mode(), self._autocast_ctx():
-                emb_out = self.model(
-                    x_nlc,
-                    org_t,
-                    embeddings_only=True,
-                    resolutions=resolutions,
-                    channels_last=False,
-                )
+                emb_out = self._encode_trunk(x_nlc, org_t, resolutions)
             non_probe_misses = sum(1 for bi in miss_indices if not all_n_flags[bi])
             if non_probe_misses > 0:
                 self.n_forward_passes += 1
@@ -1073,12 +1317,14 @@ class AlphaGenomeRunner(ModelRunner):
                 if need_1bp
                 else None
             )
+            epair_miss = emb_out.get("embeddings_pair")
             del emb_out
 
             store_dtype = self.amp_dtype if self.amp_dtype is not None else torch.float32
             for j, bi in enumerate(miss_indices):
                 e128_i = e128_miss[j : j + 1]
                 e1_i = e1_miss[j : j + 1] if e1_miss is not None else None
+                epair_i = epair_miss[j : j + 1] if epair_miss is not None else None
                 cached_e128[bi] = e128_i
                 cached_e1[bi] = e1_i
                 if use_cache:
@@ -1087,6 +1333,8 @@ class AlphaGenomeRunner(ModelRunner):
                         e1_i.detach().to(device="cpu", dtype=store_dtype) if e1_i is not None else None,
                         e128_i.detach().to(device="cpu", dtype=store_dtype),
                         is_all_n=all_n_flags[bi],
+                        pair_key=pair_keys[bi],
+                        epair=epair_i.detach().to(device="cpu", dtype=store_dtype) if epair_i is not None else None,
                     )
 
         # Assemble full batch on compute device (moving only CPU cache hits).
@@ -1098,6 +1346,149 @@ class AlphaGenomeRunner(ModelRunner):
         else:
             e1_batch = None
         return e1_batch, e128_batch
+
+    def _get_pair_embeddings(self, x_t: torch.Tensor) -> torch.Tensor:
+        """Return full ``(B, S_pair, S_pair, 128)`` pair embeddings on ``self.device`` using the LRU cache."""
+        B = int(x_t.shape[0])
+        use_cache = self._emb_cache.max_pair > 0
+        amp_tag = str(self.amp_dtype)
+        keys: list[tuple[Any, ...]] = []
+        pair_keys: list[tuple[Any, ...]] = []
+        all_n_flags: list[bool] = [False] * B
+        cached_pair: list[torch.Tensor | None] = [None] * B
+        miss_indices: list[int] = []
+
+        if use_cache:
+            digests, all_n_flags = _pack_window_keys(x_t)
+            for i in range(B):
+                k = (digests[i], self.organism_index, self.in_window, self.out_span, amp_tag)
+                pk = (digests[i], self.organism_index, self.in_window, amp_tag)
+                keys.append(k)
+                pair_keys.append(pk)
+                ep_h = self._emb_cache.get_pair(pk, is_all_n=all_n_flags[i])
+                if ep_h is not None:
+                    cached_pair[i] = ep_h
+                    if not all_n_flags[i]:
+                        self.n_emb_cache_hits += 1
+                else:
+                    miss_indices.append(i)
+        else:
+            miss_indices = list(range(B))
+
+        if miss_indices:
+            x_miss = x_t[miss_indices] if len(miss_indices) < B else x_t
+            x_nlc = x_miss.transpose(1, 2).contiguous()
+            org_t = torch.full((x_nlc.shape[0],), self.organism_index, dtype=torch.long, device=self.device)
+            # Pair embeddings only require the trunk (resolutions=(128,) skips the 1bp decoder!).
+            with torch.inference_mode(), self._autocast_ctx():
+                emb_out = self._encode_trunk(x_nlc, org_t, (128,))
+            non_probe_misses = sum(1 for bi in miss_indices if not all_n_flags[bi])
+            if non_probe_misses > 0:
+                self.n_forward_passes += 1
+                self.n_windows_scored += non_probe_misses
+
+            epair_miss = emb_out.get("embeddings_pair")
+            if epair_miss is None:
+                raise RuntimeError("AlphaGenome model.encode() did not return 'embeddings_pair'.")
+            e128_miss = emb_out.get("embeddings_128bp")
+            if e128_miss is not None:
+                e128_miss = e128_miss[:, :, self._c128_start : self._c128_end].contiguous()
+            del emb_out
+
+            store_dtype = self.amp_dtype if self.amp_dtype is not None else torch.float32
+            for j, bi in enumerate(miss_indices):
+                epair_i = epair_miss[j : j + 1].contiguous()
+                cached_pair[bi] = epair_i
+                if use_cache:
+                    e128_i = e128_miss[j : j + 1] if e128_miss is not None else None
+                    if e128_i is not None:
+                        self._emb_cache.put(
+                            keys[bi],
+                            None,
+                            e128_i.detach().to(device="cpu", dtype=store_dtype),
+                            is_all_n=all_n_flags[bi],
+                            pair_key=pair_keys[bi],
+                            epair=epair_i.detach().to(device="cpu", dtype=store_dtype),
+                        )
+                    else:
+                        self._emb_cache.put_pair(
+                            pair_keys[bi],
+                            epair_i.detach().to(device="cpu", dtype=store_dtype),
+                            is_all_n=all_n_flags[bi],
+                        )
+
+        dev_pair = [
+            t.to(self.device, non_blocking=True) if t.device != self.device else t
+            for t in cached_pair  # type: ignore[union-attr]
+        ]
+        pair_batch = dev_pair[0] if B == 1 else torch.cat(dev_pair, dim=0)
+        return pair_batch.contiguous()
+
+    def _run_contact_maps_once(
+        self,
+        x_t: torch.Tensor,
+        heads: Sequence[str],
+    ) -> dict[str, torch.Tensor]:
+        specs = [self.validate_contact_map(h) for h in heads]
+        pair_batch = self._get_pair_embeddings(x_t)
+        B = int(x_t.shape[0])
+        org_t = torch.full((B,), self.organism_index, dtype=torch.long, device=self.device)
+        with torch.inference_mode(), self._autocast_ctx():
+            # Returns (B, T, S_pair, S_pair) when channels_last=False
+            pred_nchw = self.model.contact_maps_head(
+                pair_batch, org_t, channels_last=False
+            ).float()
+        out: dict[str, torch.Tensor] = {}
+        for sp in specs:
+            if sp["is_aggregate"]:
+                idxs = list(sp["aggregate_indices"])
+                mat = pred_nchw[:, idxs, :, :].mean(dim=1)
+            else:
+                mat = pred_nchw[:, int(sp["track_index"]), :, :]
+            out[sp["name"]] = mat.detach().float()
+        del pred_nchw
+        return out
+
+    def predict_contact_maps(
+        self,
+        x_np: np.ndarray | torch.Tensor,
+        heads: Sequence[str],
+        *,
+        rc_average: bool = False,
+    ) -> dict[str, Any]:
+        """Predict 2D contact-map matrices ``(B, S_pair, S_pair)`` at 2048 bp resolution."""
+        for h in heads:
+            self.validate_contact_map(h)
+        if isinstance(x_np, torch.Tensor):
+            x_t = x_np
+            if x_t.device != self.device or x_t.dtype != torch.float32:
+                x_t = x_t.to(device=self.device, dtype=torch.float32, non_blocking=True)
+            if not x_t.is_contiguous():
+                x_t = x_t.contiguous()
+            want_tensor = True
+        else:
+            x_t = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(
+                self.device, non_blocking=True
+            )
+            want_tensor = False
+
+        if int(x_t.shape[-1]) != self.in_window:
+            raise ValueError(
+                f"Expected input length {self.in_window}, got {int(x_t.shape[-1])}."
+            )
+
+        fwd = self._run_contact_maps_once(x_t, heads)
+        if not rc_average:
+            res = {h: fwd[h] for h in heads}
+        else:
+            x_rc = x_t.flip(dims=(1, 2)).contiguous()
+            rev = self._run_contact_maps_once(x_rc, heads)
+            # Reversing DNA reverses both genomic axes of the symmetric contact matrix.
+            res = {h: 0.5 * (fwd[h] + rev[h].flip(dims=(-2, -1))) for h in heads}
+
+        if want_tensor:
+            return res
+        return {h: t.detach().cpu().numpy() for h, t in res.items()}
 
     def _run_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, torch.Tensor]:
         specs = [self.validate_head(h) for h in heads]
