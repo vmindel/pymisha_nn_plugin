@@ -1670,6 +1670,10 @@ def _probe_head(
     if isinstance(runner, CherimoyaRunner):
         _validate_cherimoya_head(head)
         return 0 if head == "count" else 1
+    from .alphagenome import AlphaGenomeRunner
+    if isinstance(runner, AlphaGenomeRunner):
+        runner.validate_head(head)
+        return 1
 
     cached = runner._head_dims.get(head)
     if cached is not None:
